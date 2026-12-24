@@ -227,6 +227,14 @@ def _fit_virtual_z(U: np.ndarray, U_ideal: np.ndarray) -> np.ndarray:
 # ===========================================================================
 # The coupler
 # ===========================================================================
+
+def _rust_engine_on() -> bool:
+    """``SNAIL_ENGINE=rust`` routes the closed-system solves (evolve_state,
+    evolve_trajectory, propagator_columns) through :mod:`snail_solver.rust_engine`.
+    An env var, so pool/joblib workers inherit it. Ignored on the GPU backend."""
+    import os
+    return os.environ.get("SNAIL_ENGINE", "").lower() == "rust" and not _SOLVER_BACKEND["gpu"]
+
 class ZhouCoupler:
     r"""Parametric coupler built from experimental g_n and participations.
 
@@ -937,6 +945,11 @@ class ZhouCoupler:
                      nsteps: int = 500000) -> np.ndarray:
         """Final state |psi(t_g)>, shape (dim,), of a Fock initial state evolved on the
         EXACT Hamiltonian (QuTiP sesolve; `atol`/`rtol`/`nsteps` are ODE options)."""
+        if _rust_engine_on():
+            from snail_solver import rust_engine
+            psi, _ = rust_engine.evolve_columns(self, [self.fock_index(init_occupations)],
+                                                t_g, atol=atol, rtol=rtol)
+            return psi[:, 0]
         H = self.to_qutip_hamiltonian()
         options = self._qutip_options(atol, rtol, nsteps)
         return self._sesolve_final(H, self.fock_index(init_occupations), t_g, options)
@@ -948,6 +961,11 @@ class ZhouCoupler:
         `times` (sorted, starting at 0) on the EXACT Hamiltonian -- e.g. to map P(t)
         at fixed pump strength (Fig. 8a style)."""
         import qutip as qt
+        if _rust_engine_on():
+            from snail_solver import rust_engine
+            states, _ = rust_engine.evolve(self, [self.fock_index(init_occupations)],
+                                           times, atol=atol, rtol=rtol)
+            return states[:, :, 0]
         H = self.to_qutip_hamiltonian()
         options = self._qutip_options(atol, rtol, nsteps)
         psi0 = self._ket(self.fock_index(init_occupations))
@@ -960,9 +978,13 @@ class ZhouCoupler:
         """4x4 projection of the realised propagator onto the (a, b) computational
         subspace (Pedersen/Wood convention; spectators start in |0>), on the EXACT
         Hamiltonian. Columns evolve |00>, |01>, |10>, |11>."""
+        indices = self._subspace_indices(a, b)
+        if _rust_engine_on():
+            from snail_solver import rust_engine
+            finals, _ = rust_engine.evolve_columns(self, indices, t_g, atol=atol, rtol=rtol)
+            return np.ascontiguousarray(finals[np.ix_(indices, range(4))])
         H = self.to_qutip_hamiltonian()
         options = self._qutip_options(atol, rtol, nsteps)
-        indices = self._subspace_indices(a, b)
         U = np.zeros((4, 4), dtype=complex)
         for col, start in enumerate(indices):
             psi_final = self._sesolve_final(H, start, t_g, options)

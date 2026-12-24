@@ -19,46 +19,78 @@ use pyo3::prelude::*;
 
 const STENCIL: usize = 8;
 
-struct EtaTable {
+struct Seg {
     t0: f64,
+    t1: f64,
     h: f64,
     vals: Vec<C>,
+}
+
+/// Piecewise-uniform eta table: segments never straddle an envelope breakpoint,
+/// and the Lagrange stencil never leaves its segment.
+struct EtaTable {
+    segs: Vec<Seg>,
     w: [f64; STENCIL], // barycentric weights for equispaced nodes
 }
 
 impl EtaTable {
-    fn new(t0: f64, h: f64, vals: Vec<C>) -> Self {
-        // w_j = (-1)^j binom(n-1, j) for equispaced nodes
+    fn new(segs: Vec<Seg>) -> Self {
         let mut w = [0.0; STENCIL];
         let mut b = 1.0;
         for j in 0..STENCIL {
             w[j] = if j % 2 == 0 { b } else { -b };
             b = b * ((STENCIL - 1 - j) as f64) / ((j + 1) as f64);
         }
-        Self { t0, h, vals, w }
+        Self { segs, w }
     }
 
     #[inline]
     fn at(&self, t: f64) -> C {
-        let n = self.vals.len();
-        let s = (t - self.t0) / self.h;
+        // last segment with t0 <= t (clamped to the first/last)
+        let k = match self.segs.binary_search_by(|sg| sg.t0.partial_cmp(&t).unwrap()) {
+            Ok(i) => i,
+            Err(0) => 0,
+            Err(i) => i - 1,
+        };
+        let sg = &self.segs[k];
+        let n = sg.vals.len();
+        let s = (t - sg.t0) / sg.h;
         let half = (STENCIL / 2) as isize;
-        let mut i0 = s.floor() as isize - (half - 1);
-        i0 = i0.clamp(0, n as isize - STENCIL as isize);
-        let i0 = i0 as usize;
+        let i0 = (s.floor() as isize - (half - 1)).clamp(0, n as isize - STENCIL as isize) as usize;
         let mut num = C::new(0.0, 0.0);
         let mut den = 0.0;
         for j in 0..STENCIL {
             let d = s - (i0 + j) as f64;
             if d == 0.0 {
-                return self.vals[i0 + j];
+                return sg.vals[i0 + j];
             }
             let c = self.w[j] / d;
-            num += self.vals[i0 + j] * c;
+            num += sg.vals[i0 + j] * c;
             den += c;
         }
+        let _ = sg.t1;
         num / den
     }
+}
+
+/// Segments of one tone from flat arrays (only those with seg_tone == p).
+fn tone_table(p: i64, seg_tone: &[i64], seg_t0: &[f64], seg_t1: &[f64], seg_off: &[i64],
+              vals: &[C]) -> PyResult<EtaTable> {
+    let mut segs = Vec::new();
+    for k in 0..seg_tone.len() {
+        if seg_tone[k] != p { continue; }
+        let (o0, o1) = (seg_off[k] as usize, seg_off[k + 1] as usize);
+        if o1 - o0 < STENCIL {
+            return Err(PyValueError::new_err("eta segment shorter than the stencil"));
+        }
+        let h = (seg_t1[k] - seg_t0[k]) / ((o1 - o0 - 1) as f64);
+        segs.push(Seg { t0: seg_t0[k], t1: seg_t1[k], h, vals: vals[o0..o1].to_vec() });
+    }
+    segs.sort_by(|a, b| a.t0.partial_cmp(&b.t0).unwrap());
+    if segs.is_empty() {
+        return Err(PyValueError::new_err("tone without eta segments"));
+    }
+    Ok(EtaTable::new(segs))
 }
 
 struct Model {
@@ -138,8 +170,13 @@ impl Model {
 
 /// Adaptive Dormand-Prince 5(4) (FSAL), Hairer's RMS error norm and step control.
 /// Returns (y(t_end), [num_eval, accepted, rejected]).
-fn dopri5(m: &Model, mut y: Vec<C>, t_end: f64, rtol: f64, atol: f64, n_max: u64)
-    -> Result<(Vec<C>, [u64; 3]), String> {
+/// `stops` (sorted, > 0) are times a step must land on exactly (outputs and envelope
+/// breakpoints); y is recorded at those with `record[i]`.
+fn dopri5(m: &Model, mut y: Vec<C>, stops: &[f64], record: &[bool], rtol: f64, atol: f64,
+          n_max: u64) -> Result<(Vec<Vec<C>>, [u64; 3]), String> {
+    let t_end = *stops.last().unwrap();
+    let mut outs: Vec<Vec<C>> = Vec::new();
+    let mut si = 0usize;
     const C2: f64 = 1.0 / 5.0; const C3: f64 = 3.0 / 10.0; const C4: f64 = 4.0 / 5.0; const C5: f64 = 8.0 / 9.0;
     const A21: f64 = 1.0 / 5.0;
     const A31: f64 = 3.0 / 40.0; const A32: f64 = 9.0 / 40.0;
@@ -166,11 +203,15 @@ fn dopri5(m: &Model, mut y: Vec<C>, t_end: f64, rtol: f64, atol: f64, n_max: u64
     }
     let mut h = if d0 < 1e-10 || d1 < 1e-10 { 1e-6 } else { 0.01 * (d0 / d1).sqrt() };
     h = h.min(t_end);
+    if stops.is_empty() { return Ok((outs, stats)); }
     let mut fac_old: f64 = 1e-4;
     let mut last_rejected = false;
-    while t < t_end {
+    while si < stops.len() {
         if stats[1] + stats[2] >= n_max { return Err(format!("n_max {n_max} steps exceeded at t={t}")); }
-        if t + h >= t_end { h = t_end - t; }
+        let target = stops[si];
+        let h_free = h;
+        let clipped = t + h >= target;
+        if clipped { h = target - t; }
         for i in 0..n { yt[i] = y[i] + k1[i] * (h * A21); }
         m.rhs(t + C2 * h, &yt, &mut k2);
         for i in 0..n { yt[i] = y[i] + (k1[i] * A31 + k2[i] * A32) * h; }
@@ -202,10 +243,19 @@ fn dopri5(m: &Model, mut y: Vec<C>, t_end: f64, rtol: f64, atol: f64, n_max: u64
             fac_old = err.max(1e-4);
             t += h;
             std::mem::swap(&mut y, &mut ynew);
-            std::mem::swap(&mut k1, &mut k7);   // FSAL
             stats[1] += 1;
             h = if last_rejected { hnew.min(h) } else { hnew };
             last_rejected = false;
+            if clipped {
+                t = target;
+                if record[si] { outs.push(y.clone()); }
+                si += 1;
+                h = hnew.max(h_free);             // a short landing step must not shrink h
+                // H may jump at a breakpoint: restart the FSAL derivative there
+                m.rhs(t, &y, &mut k1); stats[0] += 1;
+            } else {
+                std::mem::swap(&mut k1, &mut k7);   // FSAL
+            }
         } else {
             h /= (1.0 / 0.2f64).min(fac11 / 0.9);
             stats[2] += 1;
@@ -213,7 +263,7 @@ fn dopri5(m: &Model, mut y: Vec<C>, t_end: f64, rtol: f64, atol: f64, n_max: u64
         }
         if h < 1e-14 * t_end.max(1.0) { return Err(format!("step size underflow at t={t}")); }
     }
-    Ok((y, stats))
+    Ok((outs, stats))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -222,7 +272,9 @@ fn build_model(
     l_ptr: &PyReadonlyArray1<i64>, l_row: &PyReadonlyArray1<i64>, l_col: &PyReadonlyArray1<i64>,
     l_val: &PyReadonlyArray1<C>, l_freq: &PyReadonlyArray1<f64>, l_amp: &PyReadonlyArray1<f64>,
     l_tone: &PyReadonlyArray1<i64>, l_conj: &PyReadonlyArray1<bool>, g: &PyReadonlyArray1<f64>,
-    diag: &PyReadonlyArray1<C>, eta_t0: f64, eta_h: f64, eta: &PyReadonlyArray2<C>,
+    diag: &PyReadonlyArray1<C>, n_tone: usize, seg_tone: &PyReadonlyArray1<i64>,
+    seg_t0: &PyReadonlyArray1<f64>, seg_t1: &PyReadonlyArray1<f64>, seg_off: &PyReadonlyArray1<i64>,
+    eta_vals: &PyReadonlyArray1<C>,
 ) -> PyResult<Model> {
     let l_ptr = l_ptr.as_slice()?;
     let (l_row, l_col, l_val) = (l_row.as_slice()?, l_col.as_slice()?, l_val.as_slice()?);
@@ -255,13 +307,11 @@ fn build_model(
             .collect();
         letter_slots.push(s);
     }
-    let eta_arr = eta.as_array();
-    let etas = (0..eta_arr.nrows())
-        .map(|p| EtaTable::new(eta_t0, eta_h, eta_arr.row(p).to_vec()))
-        .collect::<Vec<_>>();
-    if etas.iter().any(|e| e.vals.len() < STENCIL) {
-        return Err(PyValueError::new_err("eta table shorter than the stencil"));
-    }
+    let (st, s0, s1, so, sv) = (seg_tone.as_slice()?, seg_t0.as_slice()?, seg_t1.as_slice()?,
+                                seg_off.as_slice()?, eta_vals.as_slice()?);
+    let etas = (0..n_tone as i64)
+        .map(|p| tone_table(p, st, s0, s1, so, sv))
+        .collect::<PyResult<Vec<_>>>()?;
     if diag.len() != dim {
         return Err(PyValueError::new_err("dimension mismatch"));
     }
@@ -300,14 +350,18 @@ fn evolve<'py>(
     l_conj: PyReadonlyArray1<bool>,
     g: PyReadonlyArray1<f64>,
     diag: PyReadonlyArray1<C>,
-    eta_t0: f64,
-    eta_h: f64,
-    eta: PyReadonlyArray2<C>,
+    n_tone: usize,
+    seg_tone: PyReadonlyArray1<i64>,
+    seg_t0: PyReadonlyArray1<f64>,
+    seg_t1: PyReadonlyArray1<f64>,
+    seg_off: PyReadonlyArray1<i64>,
+    eta_vals: PyReadonlyArray1<C>,
     y0: PyReadonlyArray2<C>,
-    t_end: f64,
+    stops: PyReadonlyArray1<f64>,
+    record: PyReadonlyArray1<bool>,
     rtol: f64,
     atol: f64,
-    n_max: u32,
+    n_max: u64,
 ) -> PyResult<(Bound<'py, PyArray2<C>>, Bound<'py, PyArray1<u64>>)> {
     let y0a = y0.as_array();
     let (d0, ncol) = (y0a.nrows(), y0a.ncols());
@@ -315,20 +369,26 @@ fn evolve<'py>(
         return Err(PyValueError::new_err("dimension mismatch"));
     }
     let model = build_model(dim, ncol, &l_ptr, &l_row, &l_col, &l_val, &l_freq, &l_amp,
-                            &l_tone, &l_conj, &g, &diag, eta_t0, eta_h, &eta)?;
+                            &l_tone, &l_conj, &g, &diag, n_tone, &seg_tone, &seg_t0, &seg_t1,
+                            &seg_off, &eta_vals)?;
+    let (stops, record) = (stops.as_slice()?.to_vec(), record.as_slice()?.to_vec());
+    if stops.len() != record.len() || stops.windows(2).any(|w| w[1] <= w[0]) || stops.first().map_or(false, |&t| t <= 0.0) {
+        return Err(PyValueError::new_err("stops must be strictly increasing and > 0"));
+    }
     let mut y = vec![C::new(0.0, 0.0); dim * ncol];
     for c in 0..ncol {
         for i in 0..dim {
             y[c * dim + i] = y0a[[i, c]];
         }
     }
-    let (yc, stats) = py
-        .allow_threads(|| dopri5(&model, y, t_end, rtol, atol, n_max as u64))
+    let (outs, stats) = py
+        .allow_threads(|| dopri5(&model, y, &stops, &record, rtol, atol, n_max))
         .map_err(|e| PyValueError::new_err(format!("dopri5 failed: {e}")))?;
-    let mut out = numpy::ndarray::Array2::<C>::zeros((dim, ncol));
-    for c in 0..ncol {
-        for i in 0..dim {
-            out[[i, c]] = yc[c * dim + i];
+    // rows = recorded outputs, each row = column-major (dim x ncol) flattened
+    let mut out = numpy::ndarray::Array2::<C>::zeros((outs.len(), dim * ncol));
+    for (r, o) in outs.iter().enumerate() {
+        for k in 0..dim * ncol {
+            out[[r, k]] = o[k];
         }
     }
     let st = stats.to_vec();
@@ -343,26 +403,27 @@ fn rhs_at<'py>(
     l_ptr: PyReadonlyArray1<i64>, l_row: PyReadonlyArray1<i64>, l_col: PyReadonlyArray1<i64>,
     l_val: PyReadonlyArray1<C>, l_freq: PyReadonlyArray1<f64>, l_amp: PyReadonlyArray1<f64>,
     l_tone: PyReadonlyArray1<i64>, l_conj: PyReadonlyArray1<bool>, g: PyReadonlyArray1<f64>,
-    diag: PyReadonlyArray1<C>, eta_t0: f64, eta_h: f64, eta: PyReadonlyArray2<C>,
-    t: f64, y: PyReadonlyArray1<C>,
+    diag: PyReadonlyArray1<C>, n_tone: usize, seg_tone: PyReadonlyArray1<i64>,
+    seg_t0: PyReadonlyArray1<f64>, seg_t1: PyReadonlyArray1<f64>, seg_off: PyReadonlyArray1<i64>,
+    eta_vals: PyReadonlyArray1<C>, t: f64, y: PyReadonlyArray1<C>,
 ) -> PyResult<Bound<'py, PyArray1<C>>> {
     let m = build_model(dim, 1, &l_ptr, &l_row, &l_col, &l_val, &l_freq, &l_amp,
-                        &l_tone, &l_conj, &g, &diag, eta_t0, eta_h, &eta)?;
+                        &l_tone, &l_conj, &g, &diag, n_tone, &seg_tone, &seg_t0, &seg_t1,
+                        &seg_off, &eta_vals)?;
     let mut dy = vec![C::new(0.0, 0.0); dim];
     m.rhs(t, y.as_slice()?, &mut dy);
     Ok(dy.into_pyarray(py))
 }
 
-/// Evaluate the eta interpolant (for the Python-side exactness guard).
+/// Evaluate tone `p`'s eta interpolant at `t` (for the Python-side exactness guard).
 #[pyfunction]
 fn eta_interp<'py>(
-    py: Python<'py>,
-    eta_t0: f64,
-    eta_h: f64,
-    eta: PyReadonlyArray1<C>,
+    py: Python<'py>, p: i64, seg_tone: PyReadonlyArray1<i64>, seg_t0: PyReadonlyArray1<f64>,
+    seg_t1: PyReadonlyArray1<f64>, seg_off: PyReadonlyArray1<i64>, eta_vals: PyReadonlyArray1<C>,
     t: PyReadonlyArray1<f64>,
 ) -> PyResult<Bound<'py, PyArray1<C>>> {
-    let tab = EtaTable::new(eta_t0, eta_h, eta.as_slice()?.to_vec());
+    let tab = tone_table(p, seg_tone.as_slice()?, seg_t0.as_slice()?, seg_t1.as_slice()?,
+                         seg_off.as_slice()?, eta_vals.as_slice()?)?;
     let v: Vec<C> = t.as_slice()?.iter().map(|&x| tab.at(x)).collect();
     Ok(v.into_pyarray(py))
 }

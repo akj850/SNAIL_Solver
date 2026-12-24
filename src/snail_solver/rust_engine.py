@@ -1,41 +1,44 @@
-"""Native (Rust) closed-system solver for :class:`ZhouCoupler` -- ``--engine rust``.
+"""Native (Rust) closed-system solver for :class:`ZhouCoupler` (``SNAIL_ENGINE=rust``).
 
-Same equation as ``ZhouCoupler._sesolve_final`` / ``propagator_columns``:
+Same equation as the QuTiP path (``_sesolve_final`` / ``evolve_trajectory`` /
+``propagator_columns``):
 
     d psi/dt = -i H(t) psi,   H(t) = sum_n g_n X(t)^n + sum_i (alpha_i/2) n_i(n_i-1),
 
 with X(t) built from ``_flux_letters()`` -- the very letters ``expand_terms`` multiplies
-out for QuTiP. Instead of 231 list-format terms with one Python callback each, the
+out for QuTiP. Instead of ~231 list-format terms with a Python callback each, the
 kernel (``rust/snail_rs``) rebuilds the sparse X(t) per RHS call and applies the
-polynomial by Horner, integrating with adaptive DOP853 at the caller's atol/rtol.
+polynomial by Horner, integrating with adaptive Dormand-Prince 5(4) at the caller's
+atol/rtol. Steps land exactly on output times and on envelope breakpoints.
 
 eta_p(t) stays the Python ``_eta_at`` (envelope, chirp, recursive DRAG untouched): it
-is sampled on a uniform grid and interpolated (8-point Lagrange) in Rust. Before each
-solve the interpolant is checked against ``_eta_at`` at random times; a mismatch above
-``ETA_TOL`` (relative to max |eta|) raises instead of returning a wrong state.
+is sampled on piecewise-uniform grids split at the envelope breakpoints (0, t_g, ramp
+edges) and interpolated (8-point Lagrange) in Rust. Before each solve the interpolant
+is checked against ``_eta_at`` at EVERY grid-interval midpoint (the worst case);
+segments above ``ETA_TOL`` are refined, and a solve that cannot meet it raises.
 """
 from __future__ import annotations
 
-from typing import Any, Dict, Sequence, Tuple
+from typing import Any, Dict, List, Sequence, Tuple
 
 import numpy as np
 
-ETA_STEP_NS = 0.02        # eta table spacing; refined automatically if the guard fails
+ETA_STEP_NS = 0.02        # initial table spacing; refined per segment as needed
 ETA_TOL = 1e-10           # max |interp - exact| / max|eta|
-N_GUARD = 512             # random check points per solve
+EDGE_EPS = 1e-12          # ns: nodes on a breakpoint take the one-sided limit
 N_MAX_STEPS = 50_000_000
 
-_PACK_CACHE: Dict[int, Tuple[Any, Dict[str, Any]]] = {}
+_PACK: Dict[str, Any] = {"cpl": None, "pack": None}
 
 
 def _static_pack(cpl) -> Dict[str, Any]:
     """Letters, g_n and the anharmonic diagonal (time- and pulse-independent)."""
-    letters = cpl._flux_letters()
     ptr, rows, cols, vals = [0], [], [], []
     freq, amp, tone, conj = [], [], [], []
-    for op, signed_freq, a, pump_key in letters:
+    for op, signed_freq, a, pump_key in cpl._flux_letters():
+        op = np.asarray(op)
         r, c = np.nonzero(op)
-        rows.append(r); cols.append(c); vals.append(np.asarray(op)[r, c])
+        rows.append(r); cols.append(c); vals.append(op[r, c])
         ptr.append(ptr[-1] + len(r))
         freq.append(float(signed_freq)); amp.append(float(a))
         if pump_key is None:
@@ -43,7 +46,7 @@ def _static_pack(cpl) -> Dict[str, Any]:
         else:
             tone.append(int(pump_key[0])); conj.append(bool(pump_key[1]))
     nmax = max(cpl.g_n) if cpl.g_n else 0
-    g = np.zeros(nmax + 1)
+    g = np.zeros(int(nmax) + 1)
     for n, gn in cpl.g_n.items():
         g[int(n)] += float(gn)
     dim = int(cpl.dim)
@@ -64,52 +67,102 @@ def _static_pack(cpl) -> Dict[str, Any]:
                 g=g, diag=diag)
 
 
-def _eta_table(cpl, t_g: float, step: float, rng: np.random.Generator):
-    """Uniform eta tables for every tone on [0, t_g], verified against `_eta_at`."""
-    import snail_rs
-    tones = list(cpl._pump_tones)
-    if not tones:
-        return 0.0, 1.0, np.zeros((0, 8), dtype=complex)
-    while True:
-        n = max(int(np.ceil(t_g / step)), 8) + 1
-        grid = np.linspace(0.0, t_g, n)
-        h = grid[1] - grid[0]
-        tab = np.array([np.broadcast_to(cpl._eta_at(tone, grid, np), grid.shape)
-                        for tone in tones], dtype=complex)
-        probe = np.sort(rng.uniform(0.0, t_g, N_GUARD))
-        worst = 0.0
-        for p, tone in enumerate(tones):
-            exact = np.array([complex(cpl._eta_at(tone, float(t), np)) for t in probe])
-            approx = snail_rs.eta_interp(0.0, h, tab[p], probe)
-            scale = max(np.max(np.abs(tab[p])), 1e-300)
-            worst = max(worst, float(np.max(np.abs(approx - exact)) / scale))
-        if worst <= ETA_TOL:
-            return 0.0, h, np.ascontiguousarray(tab)
-        if step < 1e-4:
-            raise RuntimeError(f"rust engine: eta interpolation error {worst:.2e} "
-                               f"> {ETA_TOL:.0e} even at step {step} ns (non-smooth "
-                               "envelope?) -- use the QuTiP path")
-        step /= 4.0
+def _pack(cpl) -> Dict[str, Any]:
+    # letters depend on the pump tones' frequencies: rebuild per coupler object
+    if _PACK["cpl"] is not cpl:
+        _PACK["cpl"], _PACK["pack"] = cpl, _static_pack(cpl)
+    return _PACK["pack"]
 
 
-def evolve_columns(cpl, starts: Sequence[int], t_g: float, *, atol: float = 1e-10,
-                   rtol: float = 1e-8, seed: int = 0) -> Tuple[np.ndarray, np.ndarray]:
-    """Final states, shape (dim, len(starts)), of the Fock kets `starts` at `t_g`;
-    plus DOP853 stats [num_eval, accepted, rejected]."""
+def tone_breakpoints(tone) -> List[float]:
+    """Times where eta_p(t) may be non-smooth: 0, t_g and the ramp edges."""
+    env = tone.envelope
+    tg = float(env.t_g)
+    pts = {0.0, tg}
+    tr = getattr(env, "t_rise", None)
+    if tr is not None:
+        pts.update({float(tr), tg - float(tr)})
+    chirp = getattr(tone, "chirp", None)
+    if chirp is not None and getattr(chirp, "t_g", None) is not None:
+        pts.update({0.0, float(chirp.t_g)})
+    return sorted(pts)
+
+
+def _eta_segments(cpl, t_end: float) -> Dict[str, np.ndarray]:
+    """Piecewise-uniform eta tables for every tone on [0, t_end], guard-verified."""
     import snail_rs
-    key = id(cpl)
-    hit = _PACK_CACHE.get(key)
-    if hit is None or hit[0] is not cpl:
-        _PACK_CACHE.clear()
-        hit = (cpl, _static_pack(cpl))
-        _PACK_CACHE[key] = hit
-    pk = hit[1]
-    t0, h, tab = _eta_table(cpl, float(t_g), ETA_STEP_NS, np.random.default_rng(seed))
-    y0 = np.zeros((pk["dim"], len(starts)), dtype=complex)
+    seg_tone, seg_t0, seg_t1, chunks = [], [], [], []
+    for p, tone in enumerate(cpl._pump_tones):
+        cuts = sorted({0.0, float(t_end)} | {b for b in tone_breakpoints(tone)
+                                             if 0.0 < b < t_end})
+        scale = None
+        for a, b in zip(cuts[:-1], cuts[1:]):
+            step = ETA_STEP_NS
+            while True:
+                n = max(int(np.ceil((b - a) / step)), 7) + 1
+                grid = np.linspace(a, b, n)
+                nodes = grid.copy()
+                nodes[0] = a + EDGE_EPS; nodes[-1] = b - EDGE_EPS   # one-sided limits
+                vals = np.broadcast_to(cpl._eta_at(tone, nodes, np), nodes.shape).astype(complex)
+                if scale is None:
+                    probe = np.linspace(0.0, t_end, 4001)
+                    scale = max(float(np.max(np.abs(cpl._eta_at(tone, probe, np)))), 1e-300)
+                mids = 0.5 * (grid[1:] + grid[:-1])
+                exact = np.broadcast_to(cpl._eta_at(tone, mids, np), mids.shape)
+                one = dict(seg_tone=np.zeros(1, np.int64), seg_t0=np.array([a]),
+                           seg_t1=np.array([b]), seg_off=np.array([0, n], np.int64),
+                           eta_vals=np.ascontiguousarray(vals))
+                approx = snail_rs.eta_interp(0, one["seg_tone"], one["seg_t0"], one["seg_t1"],
+                                             one["seg_off"], one["eta_vals"], mids)
+                worst = float(np.max(np.abs(approx - exact))) / scale
+                if worst <= ETA_TOL:
+                    break
+                if step < 1e-4:
+                    raise RuntimeError(
+                        f"rust engine: eta interpolation error {worst:.2e} > {ETA_TOL:.0e} "
+                        f"on [{a:.4f}, {b:.4f}] ns even at step {step:.1e} ns "
+                        "(an unlisted envelope breakpoint?) -- use the QuTiP path")
+                step /= 4.0
+            seg_tone.append(p); seg_t0.append(a); seg_t1.append(b); chunks.append(vals)
+    off = np.concatenate([[0], np.cumsum([len(c) for c in chunks])]).astype(np.int64)
+    return dict(n_tone=len(cpl._pump_tones),
+                seg_tone=np.asarray(seg_tone, np.int64), seg_t0=np.asarray(seg_t0, float),
+                seg_t1=np.asarray(seg_t1, float), seg_off=off,
+                eta_vals=(np.ascontiguousarray(np.concatenate(chunks)) if chunks
+                          else np.zeros(0, complex)))
+
+
+def evolve(cpl, starts: Sequence[int], times: Sequence[float], *, atol: float = 1e-10,
+           rtol: float = 1e-8, **_ignored: Any) -> Tuple[np.ndarray, np.ndarray]:
+    """States at each of `times` (sorted, from 0) for the Fock kets `starts`:
+    shape (len(times), dim, len(starts)); plus [num_eval, accepted, rejected]."""
+    import snail_rs
+    times = np.asarray(times, dtype=float)
+    if times.ndim != 1 or times.size == 0 or times[0] < 0 or np.any(np.diff(times) <= 0):
+        raise ValueError("times must be strictly increasing and start >= 0")
+    pk = _pack(cpl)
+    dim, k = pk["dim"], len(starts)
+    t_end = float(times[-1])
+    eta = _eta_segments(cpl, t_end)
+    bps = [b for tone in cpl._pump_tones for b in tone_breakpoints(tone) if 0.0 < b < t_end]
+    stops = np.array(sorted(set(times[times > 0].tolist()) | set(bps)), dtype=float)
+    record = np.isin(stops, times)
+    y0 = np.zeros((dim, k), dtype=complex)
     for c, s in enumerate(starts):
         y0[int(s), c] = 1.0
-    out, stats = snail_rs.evolve(pk["dim"], pk["l_ptr"], pk["l_row"], pk["l_col"],
-                                 pk["l_val"], pk["l_freq"], pk["l_amp"], pk["l_tone"],
-                                 pk["l_conj"], pk["g"], pk["diag"], t0, h, tab, y0,
-                                 float(t_g), float(rtol), float(atol), N_MAX_STEPS)
-    return np.asarray(out), np.asarray(stats)
+    out, stats = snail_rs.evolve(dim, pk["l_ptr"], pk["l_row"], pk["l_col"], pk["l_val"],
+                                 pk["l_freq"], pk["l_amp"], pk["l_tone"], pk["l_conj"],
+                                 pk["g"], pk["diag"], eta["n_tone"], eta["seg_tone"],
+                                 eta["seg_t0"], eta["seg_t1"], eta["seg_off"],
+                                 eta["eta_vals"], y0, stops, record, float(rtol),
+                                 float(atol), N_MAX_STEPS)
+    states = np.asarray(out).reshape(-1, k, dim).transpose(0, 2, 1)   # (n_out, dim, k)
+    if times[0] == 0.0:
+        states = np.concatenate([y0[None], states], axis=0)
+    return states, np.asarray(stats)
+
+
+def evolve_columns(cpl, starts: Sequence[int], t_g: float, **solver: Any):
+    """Final states (dim, len(starts)) at t_g, plus solver stats."""
+    states, stats = evolve(cpl, starts, [float(t_g)], **solver)
+    return states[-1], stats
