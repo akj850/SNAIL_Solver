@@ -581,12 +581,19 @@ class ScqubitsTransmonCoupler:
         return U
 
     # ------------------------------------------------------------------ dressed observables
-    def dressed_observables(self, H: Optional[np.ndarray] = None) -> Dict[str, Any]:
+    def dressed_observables(self, H: Optional[np.ndarray] = None,
+                            alpha_optional: bool = False) -> Dict[str, Any]:
         """Dressed 0->1 frequencies and anharmonicities (GHz) and lambda_i = |<0~|Phi_S|1~_i>|
-        of a static Hamiltonian (default: this coupler's)."""
+        of a static Hamiltonian (default: this coupler's).
+
+        alpha_optional: report a transmon's alpha only where its dressed |2> is identifiable,
+        instead of raising. For callers that need only f01 / lambda (|0> and |1_i>): with the
+        SNAIL terms on top of a snail_in_fit=False calibration, |2_i> can hybridise 50/50 with
+        |1_i 1_s> although the fit itself (SNAIL off) identified it."""
+        opt = tuple(self.transmon_modes) if alpha_optional else self.bare_alpha_modes
         return _dressed_observables(self.static_hamiltonian() if H is None else H,
                                     self.dims, self.coupler_index, self.transmon_modes,
-                                    optional_alpha=self.bare_alpha_modes)
+                                    optional_alpha=opt)
 
     def describe(self) -> str:
         c = self.coupler_index

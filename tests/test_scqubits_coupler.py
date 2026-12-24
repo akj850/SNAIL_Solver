@@ -276,6 +276,21 @@ def test_alpha_fallback_at_the_02_11_collision():
     assert abs(obs["lambda"][1] - 0.1) < 1e-6
 
 
+def test_lambda_readback_survives_snail_hybridised_two_state():
+    """Fit with the SNAIL off identifies |2_B>; with g3/g4 added, |0,2,0> is a 50/50 hybrid with
+    |0,1,1> (kf_g4_scan_scq_lam g4 4.60 MHz, w_p 1.35, qubit B 4.85). Reading lambda back must
+    not need B's alpha (the runner's prepare failed there, 2026-12-22)."""
+    dims = [5, 5, 16]
+    spec = {0: {"f01_GHz": 3.5, "alpha_GHz": -0.12}, 1: {"f01_GHz": 4.85, "alpha_GHz": -0.12}}
+    q = ScqubitsTransmonCoupler.calibrated(spec, 4.7, {0: 0.1, 1: 0.1},
+                                           {3: 0.060, 4: 0.0046}, dims, alpha_fallback=True)
+    with pytest.raises(RuntimeError, match=r"\[0, 2, 0\]"):
+        q.dressed_observables()
+    obs = q.dressed_observables(alpha_optional=True)
+    assert 1 not in obs["alpha_GHz"]
+    assert abs(obs["lambda"][0] - 0.1) < 0.01 and abs(obs["lambda"][1] - 0.1) < 0.01
+
+
 def test_degenerate_lambda_target_is_rejected():
     """Dressed qubit and coupler targets at the same frequency: lambda = 0.1 is not reachable;
     a g ~ 0 'solution' (arbitrary degenerate eigenvectors) must not be accepted."""

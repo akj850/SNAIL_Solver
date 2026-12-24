@@ -153,7 +153,7 @@ def prepare(device_path, wp, eta, levels, chirp=None):
         warnings.warn(f"qubit_levels = {cfg['qubit_levels']} < 5: the pumped transmons are not "
                       f"converged (scqubits_coupler docstring, 'Transmon levels')", stacklevel=2)
     model = model_at(dev, cfg, opts)
-    lam = model.dressed_observables()["lambda"]
+    lam = model.dressed_observables(alpha_optional=True)["lambda"]   # only |0>, |1_i> needed
     cfg = dict(cfg, lam_a=float(lam[0]), lam_b=float(lam[1]))   # the model's own lambda
     t_g = float(nominal_t_g(cfg, eta))
     cpl, w_p, pk = build_coupler(cfg, t_g, 1.0, 0.0, None, None, chirp_coeffs_GHz=chirp)
