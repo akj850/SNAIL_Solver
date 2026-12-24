@@ -1,0 +1,19 @@
+[package]
+name = "snail_rs"
+version = "0.1.0"
+edition = "2021"
+description = "Native sesolve kernel for ZhouCoupler: H(t) = sum_n g_n X(t)^n + anharm"
+
+[lib]
+name = "snail_rs"
+crate-type = ["cdylib"]
+
+[dependencies]
+pyo3 = { version = "0.23", features = ["extension-module", "abi3-py312"] }
+numpy = "0.23"
+num-complex = "0.4"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
