@@ -35,6 +35,17 @@ UNROLL = int(os.environ.get("SNAIL_GPU_UNROLL", "1"))       # DP5 steps per loop
 MAX_ITERS = 50_000_000
 
 
+def pool_context():
+    """multiprocessing context for CPU pools while the GPU path is on: workers must not be
+    forked from a process whose JAX/CUDA runtime is already running (fork + JAX threads
+    can deadlock), so use forkserver (spawn on macOS); None = the platform default."""
+    if not enabled():
+        return None
+    import multiprocessing as mp
+    import sys
+    return mp.get_context("spawn" if sys.platform == "darwin" else "forkserver")
+
+
 def enabled() -> bool:
     return (os.environ.get("SNAIL_GPU_RABI", "") not in ("", "0")
             and os.environ.get("SNAIL_ENGINE", "").lower() == "rust")
@@ -106,23 +117,27 @@ def _build_solver(st: _Static, n_stop: int, n_out: int, rtol: float, atol: float
         interp = jnp.sum(c * v) / jnp.sum(c)
         return jnp.where(jnp.any(hit), jnp.sum(jnp.where(hit, v, 0.0)), interp)
 
-    # The 8 fixed letter operators, dense: X(t) v = sum_l coef_l(t) O_l v as a shared GEMM
-    # per Horner stage (a scatter per sparse product left the GPU launch-bound, and
-    # materialising X per trajectory left it memory-bound).
-    Od = np.zeros((st.L.shape[0], dim, dim), complex)
-    for l in range(st.L.shape[0]):
-        np.add.at(Od[l], (st.rows, st.cols), st.L[l])
-    Od = jnp.asarray(Od)
+    # Every letter operator (a, a^dagger, ... on one mode) has at most ONE nonzero per
+    # row, so O_l v = val_l * v[col_l] and X v = sum_l coef_l val_l v[col_l]: a fused
+    # gather + multiply-add (no scatter, no padded dense products, X never built).
+    nlet = len(pk["l_freq"]); ptr = pk["l_ptr"]
+    colmap = np.zeros((nlet, dim), np.int32); valmap = np.zeros((nlet, dim), complex)
+    for l in range(nlet):
+        r_ = pk["l_row"][ptr[l]:ptr[l + 1]]; c_ = pk["l_col"][ptr[l]:ptr[l + 1]]
+        if len(np.unique(r_)) != len(r_):
+            raise ValueError("gpu_rabi: a letter operator has >1 nonzero in a row")
+        colmap[l, r_] = c_; valmap[l, r_] = pk["l_val"][ptr[l]:ptr[l + 1]]
+    colmap = jnp.asarray(colmap); valmap = jnp.asarray(valmap)
 
     def rhs(t, y, freq, es):
         e = eta(t, es)
         pump = jnp.where(tone < 0, 1.0 + 0j, jnp.where(conj, jnp.conj(e), e))
         ph = -freq * t
         coef = (lamp * jnp.cos(ph) + 1j * (lamp * jnp.sin(ph))) * pump
-        # X v = sum_l coef_l (O_l v): under vmap the O_l v products of a whole group are
-        # one GEMM against the shared operators; X itself is never materialised.
+        cv = coef[:, None] * valmap                      # (nlet, dim), once per RHS
+
         def Xv(v):
-            return jnp.einsum("l,li->i", coef, jnp.einsum("lij,j->li", Od, v))
+            return jnp.sum(cv * v[colmap], axis=0)
         acc = g[nmax] * y
         for n in range(nmax - 1, -1, -1):
             acc = Xv(acc) + g[n] * y
@@ -301,48 +316,70 @@ def solve(items: Sequence[Dict[str, Any]], rtol: float, atol: float,
 # ---------------------------------------------------------------------------
 # find_stark_resonance hook
 # ---------------------------------------------------------------------------
-def prefetch(args: Sequence[Tuple], log=print) -> Dict[bytes, np.ndarray]:
+def _prep_one(a: Tuple) -> Optional[Dict[str, Any]]:
+    """Host-side preparation of one `_chevron_worker` argument tuple (runs in a pool)."""
+    from snail_solver import rust_engine as RE
+    from snail_solver.find_stark_resonance import build_chevron_coupler
+    config, eta_op, wp_offset, times, solver, spec_abs_GHz, build_kw = a
+    times = np.asarray(times, float)
+    if times[0] != 0.0:
+        return None
+    cpl, _w = build_chevron_coupler(config, eta_op, wp_offset, float(times[-1]),
+                                    spec_abs_GHz=spec_abs_GHz, **build_kw)
+    if len(cpl._pump_tones) != 1:
+        return None
+    pk = RE._static_pack(cpl)
+    if np.any(pk["l_tone"] > 0):
+        return None
+    t_end = float(times[-1])
+    eta = RE._eta_segments(cpl, t_end)
+    bps = [b for b in RE.tone_breakpoints(cpl._pump_tones[0]) if 0.0 < b < t_end]
+    stops = np.array(sorted(set(times[times > 0].tolist()) | set(bps)), dtype=float)
+    out_slot = {float(x): k for k, x in enumerate(times[1:])}
+    rec = np.array([out_slot.get(float(x), -1) for x in stops], np.int32)
+    init = [0] * cpl.n_modes; init[1] = 1
+    tgt = [0] * cpl.n_modes; tgt[0] = 1
+    y0 = np.zeros(int(pk["dim"]), complex); y0[cpl.fock_index(init)] = 1.0
+    layout = (tuple(cpl.dims), int(cpl.coupler_index), int(cpl.n_modes))
+    return dict(pk=pk, freq=np.asarray(pk["l_freq"], float), eta=eta, y0=y0, times=times,
+                stops=stops, rec=rec, init=init, tgt=tgt, layout=layout,
+                solver=dict(solver))
+
+
+def prefetch(args: Sequence[Tuple], log=print, n_jobs: int = 1) -> Dict[bytes, np.ndarray]:
     """Solve the eligible `_chevron_worker` argument tuples on the GPU; return
     {pickled args: population_channels stack} exactly as the worker would."""
-    from snail_solver import rust_engine as RE
+    from concurrent.futures import ProcessPoolExecutor
     from snail_solver.find_stark_resonance import build_chevron_coupler, population_channels
+    t0 = time.perf_counter()
+    if n_jobs > 1 and len(args) > 1:
+        with ProcessPoolExecutor(max_workers=n_jobs, mp_context=pool_context()) as pool:
+            preps = list(pool.map(_prep_one, args, chunksize=max(1, len(args) // (4 * n_jobs))))
+    else:
+        preps = [_prep_one(a) for a in args]
     items, keep = [], []
     st: Optional[_Static] = None
-    solver0 = None
-    t0 = time.perf_counter()
-    for a in args:
-        config, eta_op, wp_offset, times, solver, spec_abs_GHz, build_kw = a
-        times = np.asarray(times, float)
-        if times[0] != 0.0 or (solver0 is not None and solver != solver0):
+    ref = None
+    for a, p in zip(args, preps):
+        if p is None:
             continue
-        cpl, _w = build_chevron_coupler(config, eta_op, wp_offset, float(times[-1]),
-                                        spec_abs_GHz=spec_abs_GHz, **build_kw)
-        if len(cpl._pump_tones) != 1:
+        if ref is None:
+            ref = p
+            st = _Static(p["pk"])
+        if p["solver"] != ref["solver"] or p["layout"] != ref["layout"] or not st.same(p["pk"]):
             continue
-        t_end = float(times[-1])
-        eta = RE._eta_segments(cpl, t_end)
-        bps = [b for b in RE.tone_breakpoints(cpl._pump_tones[0]) if 0.0 < b < t_end]
-        stops = np.array(sorted(set(times[times > 0].tolist()) | set(bps)), dtype=float)
-        out_slot = {float(x): k for k, x in enumerate(times[1:])}
-        rec = np.array([out_slot.get(float(x), -1) for x in stops], np.int32)
-        pk = RE._static_pack(cpl)
-        if st is None:
-            st = _Static(pk)
-        elif not st.same(pk):
-            continue
-        init = [0] * cpl.n_modes; init[1] = 1
-        tgt = [0] * cpl.n_modes; tgt[0] = 1
-        y0 = np.zeros(st.dim, complex); y0[cpl.fock_index(init)] = 1.0
-        solver0 = solver
-        if np.any(pk["l_tone"] > 0):
-            continue
-        items.append(dict(st=st, freq=np.asarray(pk["l_freq"], float), eta=eta, y0=y0,
-                          times=times, stops=stops, rec=rec))
-        keep.append((a, cpl, init, tgt))
+        p["st"] = st
+        items.append(p)
+        keep.append(a)
     if not items:
         return {}
-    log(f"  gpu rabi: built {len(items)}/{len(args)} couplers in {time.perf_counter() - t0:.1f} s")
-    states = solve(items, rtol=float(solver0.get("rtol", 1e-8)),
-                   atol=float(solver0.get("atol", 1e-10)), log=log)
-    return {pickle.dumps(a): population_channels(cpl, s, init, tgt)
-            for (a, cpl, init, tgt), s in zip(keep, states)}
+    log(f"  gpu rabi: prepared {len(items)}/{len(args)} trajectories in "
+        f"{time.perf_counter() - t0:.1f} s ({n_jobs} processes)")
+    states = solve(items, rtol=float(ref["solver"].get("rtol", 1e-8)),
+                   atol=float(ref["solver"].get("atol", 1e-10)), log=log)
+    # population channels need only the (shared) mode layout: one reference coupler
+    a0 = keep[0]
+    cpl0, _ = build_chevron_coupler(a0[0], a0[1], a0[2], float(np.asarray(a0[3])[-1]),
+                                    spec_abs_GHz=a0[5], **a0[6])
+    return {pickle.dumps(a): population_channels(cpl0, s_, it["init"], it["tgt"])
+            for a, it, s_ in zip(keep, items, states)}

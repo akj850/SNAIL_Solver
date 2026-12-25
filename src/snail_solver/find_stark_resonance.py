@@ -174,6 +174,11 @@ def build_chevron_coupler(config: Dict[str, Any], eta_op: float,
 # ---------------------------------------------------------------------------
 # Parallel chevron scan
 # ---------------------------------------------------------------------------
+def _pool_context():
+    from snail_solver import gpu_rabi
+    return gpu_rabi.pool_context()
+
+
 def _resolve_jobs(n_jobs: Optional[int]) -> int:
     if n_jobs and n_jobs > 0:
         return int(n_jobs)
@@ -324,13 +329,14 @@ def prefetch(calls: Sequence[Dict[str, Any]], n_jobs: Optional[int] = None) -> N
     from snail_solver import gpu_rabi
     if gpu_rabi.enabled():
         # Rabi-stage trajectories on the GPU(s); anything ineligible stays on the CPU.
-        done = gpu_rabi.prefetch(args, log=lambda m: print(m, flush=True))
+        done = gpu_rabi.prefetch(args, log=lambda m: print(m, flush=True),
+                                 n_jobs=_resolve_jobs(n_jobs))
         _PREFETCHED.update(done)
         args = [a for a in args if pickle.dumps(a) not in done]
     jobs = _resolve_jobs(n_jobs)
     if jobs <= 1 or len(args) <= 1:
         return
-    with ProcessPoolExecutor(max_workers=jobs) as pool:
+    with ProcessPoolExecutor(max_workers=jobs, mp_context=_pool_context()) as pool:
         for a, c in zip(args, pool.map(_chevron_worker, args)):
             _PREFETCHED[pickle.dumps(a)] = c
 
@@ -382,7 +388,7 @@ def scan(config: Dict[str, Any], t_g: float, amp_scale: float,
         for i in todo:
             cols[i] = _chevron_worker(args[i])
     else:
-        with ProcessPoolExecutor(max_workers=jobs) as pool:
+        with ProcessPoolExecutor(max_workers=jobs, mp_context=_pool_context()) as pool:
             for i, c in zip(todo, pool.map(_chevron_worker, [args[i] for i in todo])):
                 cols[i] = c
 
