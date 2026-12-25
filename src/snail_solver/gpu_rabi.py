@@ -29,8 +29,11 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
-GROUP = int(os.environ.get("SNAIL_GPU_GROUP", "420"))     # max trajectories per GPU program
-GROUPS_PER_DEV = int(os.environ.get("SNAIL_GPU_GROUPS_PER_DEV", "3"))
+GROUP = int(os.environ.get("SNAIL_GPU_GROUP", "4096"))    # max trajectories per GPU program
+# groups per device: 1 on a single GPU (largest batch wins), 3 across several GPUs so the
+# longest-first queue can balance them (measured on H200: 86 s vs 161 s for 5 groups on
+# one GPU; 72.6 s for 3 per GPU over 7 GPUs)
+_GPD = os.environ.get("SNAIL_GPU_GROUPS_PER_DEV", "")
 UNROLL = int(os.environ.get("SNAIL_GPU_UNROLL", "1"))       # DP5 steps per loop iteration
 MAX_ITERS = 50_000_000
 
@@ -228,8 +231,8 @@ def solve(items: Sequence[Dict[str, Any]], rtol: float, atol: float,
     n_out = max(n_times) - 1
     devs = [d for d in jax.devices() if d.platform == "gpu"] or jax.devices()
     order = np.argsort([float(it["times"][-1]) for it in items], kind="stable")
-    # several groups per device so the longest-first queue can balance the load
-    G = int(min(GROUP, max(16, -(-len(items) // (GROUPS_PER_DEV * len(devs))))))
+    gpd = int(_GPD) if _GPD else (1 if len(devs) == 1 else 3)
+    G = int(min(GROUP, max(16, -(-len(items) // (gpd * len(devs))))))
     nseg = max(len(it["eta"]["seg_t0"]) for it in items)    # one padded shape for all
     wmax = max(int(np.max(np.diff(it["eta"]["seg_off"]))) for it in items)
     groups = [order[i:i + G] for i in range(0, len(order), G)]
