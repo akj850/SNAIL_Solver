@@ -321,6 +321,12 @@ def prefetch(calls: Sequence[Dict[str, Any]], n_jobs: Optional[int] = None) -> N
                                 k["chirp_coeffs_GHz"], k["drag_n_pump"],
                                 k["drag_channels"], k["eta_op"])
         args.extend(a)
+    from snail_solver import gpu_rabi
+    if gpu_rabi.enabled():
+        # Rabi-stage trajectories on the GPU(s); anything ineligible stays on the CPU.
+        done = gpu_rabi.prefetch(args, log=lambda m: print(m, flush=True))
+        _PREFETCHED.update(done)
+        args = [a for a in args if pickle.dumps(a) not in done]
     jobs = _resolve_jobs(n_jobs)
     if jobs <= 1 or len(args) <= 1:
         return

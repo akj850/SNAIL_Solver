@@ -1,0 +1,292 @@
+"""Batched GPU solves for the Rabi (gate-shaped chevron) table.
+
+`rabi_shift_table` needs ``amp_points * wp_points`` independent trajectories (1681 for
+41 x 41). On the CPU each is one Rust DP5 solve in a process pool; here they run as ONE
+vectorised JAX program per group, on every visible GPU.
+
+The physics and the method are the Rust engine's (:mod:`snail_solver.rust_engine`):
+  * H(t) = sum_n g_n X(t)^n + D on the exact union sparsity pattern of X(t) (no RWA, no
+    Floquet, every counter-rotating term), applied by Horner;
+  * per trajectory adaptive Dormand-Prince 5(4) with the Rust controller (Hairer RMS norm,
+    PI beta = 0.04, initial-step heuristic, steps landing exactly on output times, FSAL
+    restart after a landing, ``h = max(hnew, h_free)`` after a landing);
+  * eta_p(t) from the SAME guard-verified piecewise tables the Rust engine uses
+    (``rust_engine._eta_segments``: ``_eta_at`` sampled between envelope breakpoints,
+    8-point barycentric Lagrange), and steps land on the same breakpoints.
+Differences from the CPU result are floating-point only (GPU summation order, the
+landing-step FSAL derivative evaluated at the landing time): ~1e-11 on the states.
+
+Single pump tone (the Rabi stage); anything else is left to the CPU (``prefetch``
+returns only what it solved).
+Enabled with ``SNAIL_GPU_RABI=1`` together with ``SNAIL_ENGINE=rust``.
+"""
+from __future__ import annotations
+
+import os
+import pickle
+import time
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+import numpy as np
+
+GROUP = int(os.environ.get("SNAIL_GPU_GROUP", "420"))     # trajectories per GPU program
+MAX_ITERS = 50_000_000
+
+
+def enabled() -> bool:
+    return (os.environ.get("SNAIL_GPU_RABI", "") not in ("", "0")
+            and os.environ.get("SNAIL_ENGINE", "").lower() == "rust")
+
+
+# ---------------------------------------------------------------------------
+# host side: couplers -> batch arrays
+# ---------------------------------------------------------------------------
+class _Static:
+    """Trajectory-independent model: letters on the union pattern, g_n, diagonal."""
+
+    def __init__(self, pk: Dict[str, Any]):
+        self.pk = pk
+        nlet = len(pk["l_freq"]); ptr = pk["l_ptr"]
+        pairs = sorted(set(zip(pk["l_row"].tolist(), pk["l_col"].tolist())))
+        slot = {p: i for i, p in enumerate(pairs)}
+        self.rows = np.array([p[0] for p in pairs], np.int32)
+        self.cols = np.array([p[1] for p in pairs], np.int32)
+        L = np.zeros((nlet, len(pairs)), complex)
+        for l in range(nlet):
+            for k in range(ptr[l], ptr[l + 1]):
+                L[l, slot[(int(pk["l_row"][k]), int(pk["l_col"][k]))]] += pk["l_val"][k]
+        self.L = L
+        self.dim = int(pk["dim"])
+
+    def same(self, pk: Dict[str, Any]) -> bool:
+        a = self.pk
+        return all(np.array_equal(a[k], pk[k]) for k in
+                   ("l_ptr", "l_row", "l_col", "l_val", "l_amp", "l_tone", "l_conj", "g", "diag")
+                   ) and int(a["dim"]) == int(pk["dim"])
+
+
+# ---------------------------------------------------------------------------
+# device side
+# ---------------------------------------------------------------------------
+_COMPILED: Dict[Any, Any] = {}
+
+
+def _build_solver(st: _Static, n_stop: int, n_out: int, rtol: float, atol: float):
+    import jax
+    jax.config.update("jax_enable_x64", True)
+    import jax.numpy as jnp
+    from jax import lax
+
+    pk = st.pk
+    dim = st.dim
+    L = jnp.asarray(st.L); rows = jnp.asarray(st.rows); cols = jnp.asarray(st.cols)
+    lamp = jnp.asarray(pk["l_amp"]); tone = jnp.asarray(pk["l_tone"]); conj = jnp.asarray(pk["l_conj"])
+    g = [float(x) for x in pk["g"]]; nmax = len(g) - 1
+    diag = jnp.asarray(pk["diag"])
+    A = [[1 / 5], [3 / 40, 9 / 40], [44 / 45, -56 / 15, 32 / 9],
+         [19372 / 6561, -25360 / 2187, 64448 / 6561, -212 / 729],
+         [9017 / 3168, -355 / 33, 46732 / 5247, 49 / 176, -5103 / 18656]]
+    Cc = [1 / 5, 3 / 10, 4 / 5, 8 / 9, 1.0]
+    B5 = [35 / 384, 0.0, 500 / 1113, 125 / 192, -2187 / 6784, 11 / 84]
+    E = [71 / 57600, 0.0, -71 / 16695, 71 / 1920, -17253 / 339200, 22 / 525, -1 / 40]
+
+    w8 = jnp.asarray([(-1.0) ** j * float(__import__("math").comb(7, j)) for j in range(8)])
+
+    def eta(t, es):
+        t0s, hs, ns, tab = es
+        k = jnp.clip(jnp.searchsorted(t0s, t, side="right") - 1, 0, t0s.shape[0] - 1)
+        sk = (t - t0s[k]) / hs[k]
+        i0 = jnp.clip(jnp.floor(sk).astype(jnp.int32) - 3, 0, ns[k] - 8)
+        v = lax.dynamic_slice(tab[k], (i0,), (8,))
+        d = sk - (i0 + jnp.arange(8))
+        hit = d == 0.0
+        c = w8 / jnp.where(hit, 1.0, d)
+        interp = jnp.sum(c * v) / jnp.sum(c)
+        return jnp.where(jnp.any(hit), jnp.sum(jnp.where(hit, v, 0.0)), interp)
+
+    def rhs(t, y, freq, es):
+        e = eta(t, es)
+        pump = jnp.where(tone < 0, 1.0 + 0j, jnp.where(conj, jnp.conj(e), e))
+        ph = -freq * t
+        coef = (lamp * jnp.cos(ph) + 1j * (lamp * jnp.sin(ph))) * pump
+        xv = coef @ L
+        acc = g[nmax] * y
+        for n in range(nmax - 1, -1, -1):
+            acc = jax.ops.segment_sum(xv * acc[cols], rows, num_segments=dim) + g[n] * y
+        return -1j * (acc + diag * y)
+
+    def comp(z):
+        return jnp.concatenate([z.real, z.imag])
+
+    def solve_one(freq, es, y0, stops, rec, nstop):
+        t_end = stops[nstop - 1]
+        k1 = rhs(0.0, y0, freq, es)
+        sc = atol + rtol * jnp.abs(comp(y0))
+        d0 = jnp.sum((comp(y0) / sc) ** 2); d1 = jnp.sum((comp(k1) / sc) ** 2)
+        h0 = jnp.where((d0 < 1e-10) | (d1 < 1e-10), 1e-6, 0.01 * jnp.sqrt(d0 / d1))
+        h0 = jnp.minimum(h0, t_end)
+        out = jnp.zeros((n_out, dim), complex)
+        s0 = (0.0, h0, y0, k1, 1e-4, jnp.int32(0), False, out, jnp.int64(0), jnp.int64(0),
+              jnp.int64(1), False)
+
+        def cond(s):
+            return (s[5] < nstop) & (~s[11])
+
+        def body(s):
+            t, h, y, k1, fo, si, lastrej, out, nacc, nrej, nfev, failed = s
+            target = stops[si]
+            h_free = h
+            clipped = t + h >= target
+            h = jnp.where(clipped, target - t, h)
+            ks = [k1]
+            for i in range(5):
+                yi = y + h * sum(a * kk for a, kk in zip(A[i], ks) if a != 0.0)
+                ks.append(rhs(t + Cc[i] * h, yi, freq, es))
+            yn = y + h * sum(b * kk for b, kk in zip(B5, ks) if b != 0.0)
+            # landing: evaluate the FSAL derivative AT the landing time (the Rust kernel
+            # evaluates k7 at t+h and recomputes k1 at the target; same up to ~1 ulp in t)
+            t7 = jnp.where(clipped, target, t + h)
+            k7 = rhs(t7, yn, freq, es)
+            ks.append(k7)
+            ev = h * sum(e * kk for e, kk in zip(E, ks) if e != 0.0)
+            scl = atol + rtol * jnp.maximum(jnp.abs(comp(y)), jnp.abs(comp(yn)))
+            err = jnp.sqrt(jnp.mean((comp(ev) / scl) ** 2))
+            fac11 = err ** (0.2 - 0.04 * 0.75)
+            fac = jnp.clip((fac11 / fo ** 0.04) / 0.9, 1.0 / 10.0, 1.0 / 0.2)
+            hnew = h / fac
+            acc = err <= 1.0
+            land = acc & clipped
+            h_acc = jnp.where(lastrej, jnp.minimum(hnew, h), hnew)
+            h_acc = jnp.where(clipped, jnp.maximum(hnew, h_free), h_acc)
+            h_rej = h / jnp.minimum(1.0 / 0.2, fac11 / 0.9)
+            r = rec[si]
+            slot = jnp.clip(r, 0, n_out - 1)
+            row = jnp.where(land & (r >= 0), yn, out[slot])
+            out = lax.dynamic_update_slice(out, row[None, :], (slot.astype(jnp.int32), jnp.int32(0)))
+            bad = ~jnp.isfinite(err) | (nacc + nrej >= MAX_ITERS)
+            return (jnp.where(acc, jnp.where(clipped, target, t + h), t),
+                    jnp.where(acc, h_acc, h_rej),
+                    jnp.where(acc, yn, y), jnp.where(acc, k7, k1),
+                    jnp.where(acc, jnp.maximum(err, 1e-4), fo),
+                    si + land.astype(jnp.int32), ~acc, out,
+                    nacc + acc.astype(jnp.int64), nrej + (~acc).astype(jnp.int64),
+                    nfev + 6, failed | bad)
+
+        s = lax.while_loop(cond, body, s0)
+        return s[7], s[8], s[9], s[10], s[11]
+
+    return jax.jit(jax.vmap(solve_one))
+
+
+def solve(items: Sequence[Dict[str, Any]], rtol: float, atol: float,
+          log=print) -> List[np.ndarray]:
+    """items: dicts with st (_Static), freq (nlet,), eta (rust_engine._eta_segments of
+    the single tone), y0 (dim,), times (sorted, times[0] == 0), stops/rec (landing times:
+    outputs and envelope breakpoints; rec = output slot or -1). Returns the states at
+    every time, (len(times), dim) each."""
+    import jax
+    jax.config.update("jax_enable_x64", True)
+    st = items[0]["st"]
+    n_times = [len(it["times"]) for it in items]
+    n_stop = max(len(it["stops"]) for it in items)
+    n_out = max(n_times) - 1
+    devs = [d for d in jax.devices() if d.platform == "gpu"] or jax.devices()
+    order = np.argsort([float(it["times"][-1]) for it in items], kind="stable")
+    groups = [order[i:i + GROUP] for i in range(0, len(order), GROUP)]
+    key = (id(st), n_stop, n_out, rtol, atol)
+    if key not in _COMPILED:
+        _COMPILED.clear()
+        _COMPILED[key] = _build_solver(st, n_stop, n_out, rtol, atol)
+    fn = _COMPILED[key]
+    t0 = time.perf_counter()
+    pending = []
+    for gi, grp in enumerate(groups):
+        idx = np.resize(grp, GROUP)                   # pad to a fixed shape (one compile)
+        freq = np.stack([items[i]["freq"] for i in idx])
+        y0 = np.stack([items[i]["y0"] for i in idx])
+        nseg = max(len(items[i]["eta"]["seg_t0"]) for i in idx)
+        wmax = max(int(np.max(np.diff(items[i]["eta"]["seg_off"]))) for i in idx)
+        t0s = np.full((GROUP, nseg), np.inf); hs = np.ones((GROUP, nseg))
+        nss = np.full((GROUP, nseg), 8, np.int32); tab = np.zeros((GROUP, nseg, wmax), complex)
+        stops = np.zeros((GROUP, n_stop)); rec = -np.ones((GROUP, n_stop), np.int32)
+        nst = np.zeros(GROUP, np.int32)
+        for j, i in enumerate(idx):
+            es = items[i]["eta"]
+            off = es["seg_off"]; ns_i = np.diff(off)
+            for q in range(len(ns_i)):
+                t0s[j, q] = es["seg_t0"][q]
+                hs[j, q] = (es["seg_t1"][q] - es["seg_t0"][q]) / (ns_i[q] - 1)
+                nss[j, q] = ns_i[q]
+                tab[j, q, :ns_i[q]] = es["eta_vals"][off[q]:off[q + 1]]
+            s_i, r_i = items[i]["stops"], items[i]["rec"]
+            stops[j, :len(s_i)] = s_i; stops[j, len(s_i):] = s_i[-1]
+            rec[j, :len(s_i)] = r_i
+            nst[j] = len(s_i)
+        es_arr = (t0s, hs, nss, tab)
+        dev = devs[gi % len(devs)]
+        args = [jax.device_put(a, dev) for a in (freq, es_arr, y0, stops, rec, nst)]
+        pending.append((grp, fn(*args)))               # async dispatch across GPUs
+    results: List[Optional[np.ndarray]] = [None] * len(items)
+    steps = []
+    for grp, (out, nacc, nrej, nfev, failed) in pending:
+        out = np.asarray(out); failed = np.asarray(failed)
+        if failed[:len(grp)].any():
+            raise RuntimeError("gpu_rabi: a trajectory failed (non-finite error or step cap)")
+        steps.extend(np.asarray(nacc)[:len(grp)].tolist())
+        for j, i in enumerate(grp):
+            nt = n_times[i]
+            results[i] = np.concatenate([items[i]["y0"][None, :], out[j, :nt - 1]], axis=0)
+    log(f"  gpu rabi: {len(items)} trajectories in {len(groups)} groups on {len(devs)} "
+        f"device(s): {time.perf_counter() - t0:.1f} s (steps/trajectory "
+        f"{int(np.min(steps))}-{int(np.max(steps))})")
+    return results
+
+
+# ---------------------------------------------------------------------------
+# find_stark_resonance hook
+# ---------------------------------------------------------------------------
+def prefetch(args: Sequence[Tuple], log=print) -> Dict[bytes, np.ndarray]:
+    """Solve the eligible `_chevron_worker` argument tuples on the GPU; return
+    {pickled args: population_channels stack} exactly as the worker would."""
+    from snail_solver import rust_engine as RE
+    from snail_solver.find_stark_resonance import build_chevron_coupler, population_channels
+    items, keep = [], []
+    st: Optional[_Static] = None
+    solver0 = None
+    t0 = time.perf_counter()
+    for a in args:
+        config, eta_op, wp_offset, times, solver, spec_abs_GHz, build_kw = a
+        times = np.asarray(times, float)
+        if times[0] != 0.0 or (solver0 is not None and solver != solver0):
+            continue
+        cpl, _w = build_chevron_coupler(config, eta_op, wp_offset, float(times[-1]),
+                                        spec_abs_GHz=spec_abs_GHz, **build_kw)
+        if len(cpl._pump_tones) != 1:
+            continue
+        t_end = float(times[-1])
+        eta = RE._eta_segments(cpl, t_end)
+        bps = [b for b in RE.tone_breakpoints(cpl._pump_tones[0]) if 0.0 < b < t_end]
+        stops = np.array(sorted(set(times[times > 0].tolist()) | set(bps)), dtype=float)
+        out_slot = {float(x): k for k, x in enumerate(times[1:])}
+        rec = np.array([out_slot.get(float(x), -1) for x in stops], np.int32)
+        pk = RE._static_pack(cpl)
+        if st is None:
+            st = _Static(pk)
+        elif not st.same(pk):
+            continue
+        init = [0] * cpl.n_modes; init[1] = 1
+        tgt = [0] * cpl.n_modes; tgt[0] = 1
+        y0 = np.zeros(st.dim, complex); y0[cpl.fock_index(init)] = 1.0
+        solver0 = solver
+        if np.any(pk["l_tone"] > 0):
+            continue
+        items.append(dict(st=st, freq=np.asarray(pk["l_freq"], float), eta=eta, y0=y0,
+                          times=times, stops=stops, rec=rec))
+        keep.append((a, cpl, init, tgt))
+    if not items:
+        return {}
+    log(f"  gpu rabi: built {len(items)}/{len(args)} couplers in {time.perf_counter() - t0:.1f} s")
+    states = solve(items, rtol=float(solver0.get("rtol", 1e-8)),
+                   atol=float(solver0.get("atol", 1e-10)), log=log)
+    return {pickle.dumps(a): population_channels(cpl, s, init, tgt)
+            for (a, cpl, init, tgt), s in zip(keep, states)}
