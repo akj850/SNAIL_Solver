@@ -110,6 +110,9 @@ pub(crate) struct Model {
     g: Vec<f64>, // g[n] multiplies X^n
     diag: Vec<C>,
     pub(crate) etas: Vec<EtaTable>,
+    // optional further pump factors per letter (empty = none; used by grouped Hamiltonians
+    // whose terms carry eta^n conj(eta)^m with n + m > 1)
+    extra: Vec<Vec<(usize, bool)>>,
 }
 
 impl Model {
@@ -123,6 +126,12 @@ impl Model {
             if self.tone[l] >= 0 {
                 let e = eta_now[self.tone[l] as usize];
                 c *= if self.conj[l] { e.conj() } else { e };
+            }
+            if !self.extra.is_empty() {
+                for &(p, cj) in &self.extra[l] {
+                    let e = eta_now[p];
+                    c *= if cj { e.conj() } else { e };
+                }
             }
             for &(slot, v) in &self.letter_slots[l] {
                 xv[slot] += c * v;
@@ -412,6 +421,7 @@ fn build_model_static(
         g: g.as_slice()?.to_vec(),
         diag: diag.as_slice()?.to_vec(),
         etas: Vec::new(),
+        extra: Vec::new(),
     })
 }
 
@@ -537,6 +547,20 @@ impl Rhs {
                                    &l_tone, &l_conj, &g, &diag)?;
         let w = std::cell::RefCell::new(m.work());
         Ok(Self { m, w })
+    }
+
+    /// Further pump factors per letter: letter l also multiplies by eta_{tone[k]} (or its
+    /// conjugate) for k in ptr[l]..ptr[l+1].
+    fn set_extra(&mut self, ptr: PyReadonlyArray1<i64>, tone: PyReadonlyArray1<i64>,
+                 conj: PyReadonlyArray1<bool>) -> PyResult<()> {
+        let (ptr, tone, conj) = (ptr.as_slice()?, tone.as_slice()?, conj.as_slice()?);
+        let nlet = self.m.letter_slots.len();
+        if ptr.len() != nlet + 1 || tone.len() != conj.len() {
+            return Err(PyValueError::new_err("extra: bad lengths"));
+        }
+        self.m.extra = (0..nlet).map(|l| (ptr[l] as usize..ptr[l + 1] as usize)
+            .map(|k| (tone[k] as usize, conj[k])).collect()).collect();
+        Ok(())
     }
 
     /// dy (length dim*ncol, column-major blocks) at time t.
