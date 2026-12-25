@@ -36,6 +36,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import pickle
 from concurrent.futures import ProcessPoolExecutor
 from typing import Any, Dict, Optional, Sequence, Tuple
 
@@ -276,6 +277,62 @@ def locate_resonance(offsets_GHz: np.ndarray, max_transfer: np.ndarray) -> float
     return _parabolic_vertex(offsets_GHz, max_transfer)
 
 
+def _scan_args(config, t_g, amp_scale, offsets_GHz, window_ns, n_time, solver,
+               spec_abs_GHz, shape, drag_beat_GHz, chirp_coeffs_GHz, drag_n_pump,
+               drag_channels, eta_op):
+    """Per-offset worker arguments of :func:`scan` (shared with :func:`prefetch`)."""
+    solver = solver or {"atol": 1e-10, "rtol": 1e-8, "nsteps": 500000}
+    eta_op = (float(eta_op) if eta_op is not None
+              else operating_eta(config, t_g, amp_scale))
+    times = np.linspace(0.0, window_ns, n_time)
+    chirp_list = ([float(c) for c in chirp_coeffs_GHz]
+                  if chirp_coeffs_GHz is not None else None)
+    build_kw = {"shape": shape, "t_g_ns": float(t_g),
+                "drag_beat_GHz": (float(drag_beat_GHz) if drag_beat_GHz is not None else None),
+                "amp_scale": float(amp_scale),
+                "chirp_coeffs_GHz": chirp_list,
+                "drag_n_pump": int(drag_n_pump),
+                # frozen dataclasses of scalars: picklable for the process pool
+                "drag_channels": (list(drag_channels) if drag_channels else None)}
+    args = [(config, eta_op, float(off), times, solver, spec_abs_GHz, build_kw)
+            for off in offsets_GHz]
+    return args, times, eta_op, chirp_list
+
+
+#: Worker results computed ahead of time, keyed by the pickled worker arguments.
+_PREFETCHED: Dict[bytes, np.ndarray] = {}
+
+
+def prefetch(calls: Sequence[Dict[str, Any]], n_jobs: Optional[int] = None) -> None:
+    """Compute the offset solves of several upcoming :func:`scan` calls in ONE
+    process pool, so workers stay busy across calls instead of idling at the end of
+    each one. `calls` are keyword-argument dicts for :func:`scan`. Pure scheduling:
+    each solve runs with exactly the arguments :func:`scan` would give it, and
+    :func:`scan` picks a result up only on an exact argument match.
+    """
+    defaults = dict(solver=None, spec_abs_GHz=None, shape="constant", drag_beat_GHz=None,
+                    chirp_coeffs_GHz=None, drag_n_pump=1, drag_channels=None, eta_op=None)
+    args = []
+    for kw in calls:
+        k = {**defaults, **kw}
+        a, _, _, _ = _scan_args(k["config"], k["t_g"], k["amp_scale"], k["offsets_GHz"],
+                                k["window_ns"], k["n_time"], k["solver"],
+                                k["spec_abs_GHz"], k["shape"], k["drag_beat_GHz"],
+                                k["chirp_coeffs_GHz"], k["drag_n_pump"],
+                                k["drag_channels"], k["eta_op"])
+        args.extend(a)
+    jobs = _resolve_jobs(n_jobs)
+    if jobs <= 1 or len(args) <= 1:
+        return
+    with ProcessPoolExecutor(max_workers=jobs) as pool:
+        for a, c in zip(args, pool.map(_chevron_worker, args)):
+            _PREFETCHED[pickle.dumps(a)] = c
+
+
+def clear_prefetch() -> None:
+    _PREFETCHED.clear()
+
+
 def scan(config: Dict[str, Any], t_g: float, amp_scale: float,
          offsets_GHz: np.ndarray, window_ns: float, n_time: int,
          solver: Optional[Dict[str, Any]] = None,
@@ -305,28 +362,23 @@ def scan(config: Dict[str, Any], t_g: float, amp_scale: float,
     leak_coupler / leak_double / leak_spectator [n_off], leak_on_resonance (at the
     offset nearest the resonance), norm_defect_max, and optionally P01 / P_leak.
     """
-    solver = solver or {"atol": 1e-10, "rtol": 1e-8, "nsteps": 500000}
-    eta_op = (float(eta_op) if eta_op is not None
-              else operating_eta(config, t_g, amp_scale))
-    times = np.linspace(0.0, window_ns, n_time)
-    chirp_list = ([float(c) for c in chirp_coeffs_GHz]
-                  if chirp_coeffs_GHz is not None else None)
-    build_kw = {"shape": shape, "t_g_ns": float(t_g),
-                "drag_beat_GHz": (float(drag_beat_GHz) if drag_beat_GHz is not None else None),
-                "amp_scale": float(amp_scale),
-                "chirp_coeffs_GHz": chirp_list,
-                "drag_n_pump": int(drag_n_pump),
-                # frozen dataclasses of scalars: picklable for the process pool
-                "drag_channels": (list(drag_channels) if drag_channels else None)}
-    args = [(config, eta_op, float(off), times, solver, spec_abs_GHz, build_kw)
-            for off in offsets_GHz]
+    args, times, eta_op, chirp_list = _scan_args(
+        config, t_g, amp_scale, offsets_GHz, window_ns, n_time, solver, spec_abs_GHz,
+        shape, drag_beat_GHz, chirp_coeffs_GHz, drag_n_pump, drag_channels, eta_op)
 
+    # Results prefetched for these exact arguments (see `prefetch`) are reused;
+    # anything else is computed here exactly as before.
+    keys = [pickle.dumps(a) for a in args]
+    cols = [_PREFETCHED.pop(k, None) for k in keys]
+    todo = [i for i, c in enumerate(cols) if c is None]
     jobs = _resolve_jobs(n_jobs)
-    if jobs <= 1 or len(args) <= 1:
-        cols = [_chevron_worker(a) for a in args]
+    if jobs <= 1 or len(todo) <= 1:
+        for i in todo:
+            cols[i] = _chevron_worker(args[i])
     else:
         with ProcessPoolExecutor(max_workers=jobs) as pool:
-            cols = list(pool.map(_chevron_worker, args))
+            for i, c in zip(todo, pool.map(_chevron_worker, [args[i] for i in todo])):
+                cols[i] = c
 
     stack = np.array(cols)                      # [n_off, len(CHANNELS), n_time]
     P10 = stack[:, CHANNELS.index("P10"), :]    # [n_off, n_time]

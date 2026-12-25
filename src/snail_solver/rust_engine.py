@@ -21,6 +21,8 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Sequence, Tuple
 
+import os
+
 import numpy as np
 
 ETA_STEP_NS = 0.02        # initial table spacing; refined per segment as needed
@@ -193,7 +195,7 @@ def _rhs_object(cpl):
     return pk["rhs"]
 
 
-def evolve_zvode(cpl, start: int, tlist: Sequence[float], *, atol: float = 1e-10,
+def evolve_zvode_scipy(cpl, start: int, tlist: Sequence[float], *, atol: float = 1e-10,
                  rtol: float = 1e-8, nsteps: int = 500000, **_ignored: Any
                  ) -> Tuple[np.ndarray, Dict[str, int]]:
     """States (len(tlist), dim) of Fock ket `start`, QuTiP-sesolve-matched; plus
@@ -204,12 +206,21 @@ def evolve_zvode(cpl, start: int, tlist: Sequence[float], *, atol: float = 1e-10
     tones = list(cpl._pump_tones)
     eta = np.zeros(max(len(tones), 1), dtype=complex)
     nfev = [0]
+    eta_fn = cpl._eta                     # the call QuTiP's coefficients make
 
-    def f(t, y):
-        nfev[0] += 1
-        for p, tone in enumerate(tones):
-            eta[p] = cpl._eta(tone, t)
-        return rhs(t, y, eta)
+    if len(tones) == 1:
+        tone0 = tones[0]
+
+        def f(t, y):
+            nfev[0] += 1
+            eta[0] = eta_fn(tone0, t)
+            return rhs(t, y, eta)
+    else:
+        def f(t, y):
+            nfev[0] += 1
+            for p, tone in enumerate(tones):
+                eta[p] = eta_fn(tone, t)
+            return rhs(t, y, eta)
 
     dim = int(_pack(cpl)["dim"])
     y0 = np.zeros(dim, dtype=complex)
@@ -228,6 +239,80 @@ def evolve_zvode(cpl, start: int, tlist: Sequence[float], *, atol: float = 1e-10
     states = np.array(out)
     states /= np.linalg.norm(states, axis=1, keepdims=True)      # normalize_output
     return states, {"nfev": nfev[0]}
+
+
+_HANN_CHECKED: Dict[Any, bool] = {}
+
+
+def _hann_specs(cpl, tones, t_end: float):
+    """Rust-side eta for raised-cosine tones without DRAG or chirp (the Rabi stage), or
+    None to call ``ZhouCoupler._eta`` from Python. Used ONLY if the Rust values equal
+    ``_eta`` bit-for-bit at every check point (edges, interior, beyond the pulse)."""
+    import snail_rs
+    from snail_solver.envelope import RaisedCosine, TWO_PI as ENV_TWO_PI
+    from snail_solver.zhou_coupler import TWO_PI
+    if os.environ.get("SNAIL_ZVODE_PY_ETA"):
+        return None
+    specs = []
+    for tone in tones:
+        env = tone.envelope
+        if (type(env) is not RaisedCosine or tone.chirp is not None or tone.is_legacy_drag
+                or tone.drag_channels_resolved()):
+            return None
+        omega_p = tone.w_p_GHz * TWO_PI
+        omega_s = cpl.omega[cpl.coupler_index]
+        prefactor = 1.0 if tone.is_eta else (2 * omega_p / (omega_p ** 2 - omega_s ** 2))
+        ph = complex(np.exp(1j * tone.phi_p))
+        specs.append((float(env.amp), float(env.t_g), float(ENV_TWO_PI), float(prefactor), ph))
+    for tone, spec in zip(tones, specs):
+        key = (id(cpl), id(tone), spec, t_end)
+        if key in _HANN_CHECKED:
+            if not _HANN_CHECKED[key]:
+                return None
+            continue
+        tg = spec[1]
+        rng = np.random.default_rng(1)
+        ts = np.concatenate([np.linspace(-0.5, max(t_end, tg) + 0.5, 20001),
+                             rng.uniform(0.0, max(t_end, tg), 20000),
+                             [0.0, tg, np.nextafter(0.0, 1), np.nextafter(tg, 0),
+                              np.nextafter(tg, 2 * tg), -0.0]])
+        want = np.array([cpl._eta(tone, float(t)) for t in ts])
+        got = np.asarray(snail_rs.hann_eta(spec, ts))
+        ok = bool(np.array_equal(want.view(np.uint64), got.view(np.uint64)))
+        _HANN_CHECKED[key] = ok
+        if not ok:
+            return None
+    return specs
+
+
+def evolve_zvode(cpl, start: int, tlist: Sequence[float], *, atol: float = 1e-10,
+                 rtol: float = 1e-8, nsteps: int = 500000, **_ignored: Any
+                 ) -> Tuple[np.ndarray, Dict[str, int]]:
+    """As :func:`evolve_zvode_scipy`, with SciPy's ZVODE C code (vendored verbatim in
+    snail_rs) driven from Rust: same integrator, options, call sequence and exact
+    eta values, without a Python frame per right-hand-side evaluation."""
+    import snail_rs
+    tlist = np.asarray(tlist, dtype=float)
+    rhs = _rhs_object(cpl)
+    tones = list(cpl._pump_tones)
+    eta_fn = cpl._eta
+    if len(tones) == 1:
+        tone0 = tones[0]
+
+        def etas(t):
+            return (eta_fn(tone0, t),)
+    else:
+        def etas(t):
+            return [eta_fn(tone, t) for tone in tones] or [0j]
+    dim = int(_pack(cpl)["dim"])
+    y0 = np.zeros(dim, dtype=complex)
+    y0[int(start)] = 1.0
+    hann = _hann_specs(cpl, tones, float(tlist[-1]))
+    states, nfev = snail_rs.zvode_evolve(rhs, etas, y0, tlist, float(rtol), float(atol),
+                                         int(nsteps), hann=hann, **_ZVODE_DEFAULTS)
+    states = np.array(states)
+    states /= np.linalg.norm(states, axis=1, keepdims=True)      # normalize_output
+    return states, {"nfev": int(nfev)}
 
 
 def zvode_final(cpl, start: int, t_g: float, **solver: Any) -> np.ndarray:

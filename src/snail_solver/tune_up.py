@@ -568,6 +568,20 @@ def rabi_shift_table(config: Dict[str, Any], target_eta: float, *,
     windows = np.full(eta.size, np.nan)
     spans = np.full(eta.size, np.nan)
     n_offsets = np.full(eta.size, float(wp_points))
+    # Rows are independent: solve every row's first-attempt offsets in one pool up
+    # front (scheduling only -- scan() reuses a result only on identical arguments;
+    # span re-tries are solved in the loop as before).
+    FSR.prefetch([dict(config=config, t_g=nominal_t_g(config, float(e)), amp_scale=1.0,
+                       offsets_GHz=(np.linspace(
+                           -(float(wp_span_MHz) if wp_span_MHz is not None
+                             else 2.0 * float(span_linewidths) * linewidth_MHz(e)) / 2.0,
+                           (float(wp_span_MHz) if wp_span_MHz is not None
+                            else 2.0 * float(span_linewidths) * linewidth_MHz(e)) / 2.0,
+                           int(wp_points)) * 1e-3 + float(wp_offset_GHz)),
+                       window_ns=nominal_t_g(config, float(e)), n_time=int(n_time),
+                       solver=solver, spec_abs_GHz=spec_abs_GHz, shape="gate",
+                       chirp_coeffs_GHz=None, drag_n_pump=drag_n_pump, eta_op=float(e))
+                  for e in eta], n_jobs=jobs)
     chevrons = []
     for i, e in enumerate(eta):
         # Each rung is a full iSWAP over nominal_t_g(e), so its window is the pulse.
@@ -668,6 +682,10 @@ def rabi_shift_table(config: Dict[str, Any], target_eta: float, *,
                         f"{'lorentzian' if cen['ok'] else 'PARABOLIC FALLBACK'}, "
                         f"vertex {(cen['vertex_GHz'] - wp_offset_GHz) * 1e3:+.4f} MHz, "
                         f"{leak_txt})")
+    n_unused = len(FSR._PREFETCHED)
+    FSR.clear_prefetch()
+    if n_unused and logger:
+        logger.info(f"  rabi table: {n_unused} prefetched solves unused (cleared)")
 
     partial = {"eta": eta, "delta_MHz": ridge, "t_g_ref_ns": t_g0,
                "target_eta": float(target_eta), "contrast": contrast,

@@ -17,6 +17,8 @@ use numpy::{IntoPyArray, PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2,
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
+mod zvode;
+
 const STENCIL: usize = 8;
 
 struct Seg {
@@ -28,7 +30,7 @@ struct Seg {
 
 /// Piecewise-uniform eta table: segments never straddle an envelope breakpoint,
 /// and the Lagrange stencil never leaves its segment.
-struct EtaTable {
+pub(crate) struct EtaTable {
     segs: Vec<Seg>,
     w: [f64; STENCIL], // barycentric weights for equispaced nodes
 }
@@ -45,7 +47,7 @@ impl EtaTable {
     }
 
     #[inline]
-    fn at(&self, t: f64) -> C {
+    pub(crate) fn at(&self, t: f64) -> C {
         // last segment with t0 <= t (clamped to the first/last)
         let k = match self.segs.binary_search_by(|sg| sg.t0.partial_cmp(&t).unwrap()) {
             Ok(i) => i,
@@ -93,7 +95,7 @@ fn tone_table(p: i64, seg_tone: &[i64], seg_t0: &[f64], seg_t1: &[f64], seg_off:
     Ok(EtaTable::new(segs))
 }
 
-struct Model {
+pub(crate) struct Model {
     dim: usize,
     ncol: usize,
     // union pattern of X in CSR
@@ -107,7 +109,7 @@ struct Model {
     conj: Vec<bool>,
     g: Vec<f64>, // g[n] multiplies X^n
     diag: Vec<C>,
-    etas: Vec<EtaTable>,
+    pub(crate) etas: Vec<EtaTable>,
 }
 
 impl Model {
@@ -128,49 +130,110 @@ impl Model {
         }
     }
 
-    #[inline]
-    fn spmv(&self, xv: &[C], x: &[C], out: &mut [C]) {
+    /// tmp = X acc for all columns at once (interleaved: index i*ncol + c). Each
+    /// column's row sum runs over the same k order as a single-column spmv, so
+    /// results are bit-identical to evolving the columns one by one.
+    #[inline(always)]
+    fn spmv_n<const NC: usize>(&self, xv: &[C], acc: &[C], tmp: &mut [C]) {
+        let z = C::new(0.0, 0.0);
         for r in 0..self.dim {
-            let mut acc = C::new(0.0, 0.0);
+            let mut s = [z; NC];
             for k in self.row_ptr[r]..self.row_ptr[r + 1] {
-                acc += xv[k] * x[self.col_idx[k]];
+                let x = xv[k];
+                let j = self.col_idx[k] * NC;
+                for c in 0..NC {
+                    s[c] += x * acc[j + c];
+                }
             }
-            out[r] = acc;
+            tmp[r * NC..r * NC + NC].copy_from_slice(&s);
+        }
+    }
+
+    #[inline(always)]
+    fn horner_n<const NC: usize>(&self, y: &[C], dy: &mut [C], w: &mut Work) {
+        let (dim, nmax) = (self.dim, self.g.len() - 1);
+        let mi = C::new(0.0, -1.0);
+        let xv: &[C] = &w.xv;
+        let acc: &mut [C] = &mut w.acc[..dim * NC];
+        let tmp: &mut [C] = &mut w.tmp[..dim * NC];
+        let y = &y[..dim * NC];
+        let dy = &mut dy[..dim * NC];
+        let diag = &self.diag[..dim];
+        let gn = self.g[nmax];
+        for i in 0..dim {
+            for c in 0..NC {
+                acc[i * NC + c] = y[c * dim + i] * gn;
+            }
+        }
+        for n in (0..nmax).rev() {
+            self.spmv_n::<NC>(xv, acc, tmp);
+            let g = self.g[n];
+            for i in 0..dim {
+                for c in 0..NC {
+                    acc[i * NC + c] = tmp[i * NC + c] + y[c * dim + i] * g;
+                }
+            }
+        }
+        for i in 0..dim {
+            for c in 0..NC {
+                dy[c * dim + i] = mi * (acc[i * NC + c] + diag[i] * y[c * dim + i]);
+            }
+        }
+    }
+
+    fn n_tones(&self) -> usize {
+        self.tone.iter().map(|&p| p + 1).max().unwrap_or(0).max(self.etas.len() as i64) as usize
+    }
+
+    fn work(&self) -> Work {
+        let z = C::new(0.0, 0.0);
+        Work {
+            xv: vec![z; self.col_idx.len()],
+            acc: vec![z; self.dim * self.ncol],
+            tmp: vec![z; self.dim * self.ncol],
+            eta: vec![z; self.etas.len().max(1)],
         }
     }
 
     /// dy = -i H(t) y for each column (column-major blocks of length dim).
-    fn rhs(&self, t: f64, y: &[C], dy: &mut [C]) {
-        let eta_now: Vec<C> = self.etas.iter().map(|e| e.at(t)).collect();
-        self.rhs_eta(t, &eta_now, y, dy);
+    fn rhs(&self, t: f64, y: &[C], dy: &mut [C], w: &mut Work) {
+        for (p, e) in self.etas.iter().enumerate() {
+            w.eta[p] = e.at(t);
+        }
+        let eta = std::mem::take(&mut w.eta);
+        self.rhs_eta(t, &eta, y, dy, w);
+        w.eta = eta;
     }
 
     /// As `rhs`, with eta_p(t) supplied by the caller (exact `_eta_at` values).
-    fn rhs_eta(&self, t: f64, eta_now: &[C], y: &[C], dy: &mut [C]) {
-        let mut xv = vec![C::new(0.0, 0.0); self.col_idx.len()];
+    pub(crate) fn rhs_eta(&self, t: f64, eta_now: &[C], y: &[C], dy: &mut [C], w: &mut Work) {
+        let mut xv = std::mem::take(&mut w.xv);
         self.x_values(t, eta_now, &mut xv);
-        let nmax = self.g.len() - 1;
-        let mut acc = vec![C::new(0.0, 0.0); self.dim];
-        let mut tmp = vec![C::new(0.0, 0.0); self.dim];
-        let mi = C::new(0.0, -1.0);
-        for c in 0..self.ncol {
-            let yc = &y[c * self.dim..(c + 1) * self.dim];
-            // Horner: acc = g_N y; acc = X acc + g_n y ... down to n = 0
-            for i in 0..self.dim {
-                acc[i] = yc[i] * self.g[nmax];
-            }
-            for n in (0..nmax).rev() {
-                self.spmv(&xv, &acc, &mut tmp);
-                for i in 0..self.dim {
-                    acc[i] = tmp[i] + yc[i] * self.g[n];
+        w.xv = xv;
+        match self.ncol {
+            1 => self.horner_n::<1>(y, dy, w),
+            2 => self.horner_n::<2>(y, dy, w),
+            3 => self.horner_n::<3>(y, dy, w),
+            4 => self.horner_n::<4>(y, dy, w),
+            _ => {
+                // generic fallback: one column at a time
+                let dim = self.dim;
+                let mut w1 = Work { xv: std::mem::take(&mut w.xv), acc: vec![C::new(0.0, 0.0); dim],
+                                    tmp: vec![C::new(0.0, 0.0); dim], eta: Vec::new() };
+                for c in 0..self.ncol {
+                    self.horner_n::<1>(&y[c * dim..(c + 1) * dim], &mut dy[c * dim..(c + 1) * dim], &mut w1);
                 }
-            }
-            let dc = &mut dy[c * self.dim..(c + 1) * self.dim];
-            for i in 0..self.dim {
-                dc[i] = mi * (acc[i] + self.diag[i] * yc[i]);
+                w.xv = w1.xv;
             }
         }
     }
+}
+
+pub(crate) struct Work {
+    xv: Vec<C>,
+    acc: Vec<C>,
+    tmp: Vec<C>,
+    eta: Vec<C>,
 }
 
 /// Adaptive Dormand-Prince 5(4) (FSAL), Hairer's RMS error norm and step control.
@@ -198,7 +261,8 @@ fn dopri5(m: &Model, mut y: Vec<C>, stops: &[f64], record: &[bool], rtol: f64, a
     let mut ynew = vec![z; n];
     let mut t = 0.0f64;
     let mut stats = [0u64; 3];
-    m.rhs(t, &y, &mut k1); stats[0] += 1;
+    let mut w = m.work();
+    m.rhs(t, &y, &mut k1, &mut w); stats[0] += 1;
     // initial step (Hairer's heuristic, simplified): h = 0.01 * ||y|| / ||f||
     let sc = |yi: f64| atol + rtol * yi.abs();
     let mut d0 = 0.0; let mut d1 = 0.0;
@@ -218,17 +282,17 @@ fn dopri5(m: &Model, mut y: Vec<C>, stops: &[f64], record: &[bool], rtol: f64, a
         let clipped = t + h >= target;
         if clipped { h = target - t; }
         for i in 0..n { yt[i] = y[i] + k1[i] * (h * A21); }
-        m.rhs(t + C2 * h, &yt, &mut k2);
+        m.rhs(t + C2 * h, &yt, &mut k2, &mut w);
         for i in 0..n { yt[i] = y[i] + (k1[i] * A31 + k2[i] * A32) * h; }
-        m.rhs(t + C3 * h, &yt, &mut k3);
+        m.rhs(t + C3 * h, &yt, &mut k3, &mut w);
         for i in 0..n { yt[i] = y[i] + (k1[i] * A41 + k2[i] * A42 + k3[i] * A43) * h; }
-        m.rhs(t + C4 * h, &yt, &mut k4);
+        m.rhs(t + C4 * h, &yt, &mut k4, &mut w);
         for i in 0..n { yt[i] = y[i] + (k1[i] * A51 + k2[i] * A52 + k3[i] * A53 + k4[i] * A54) * h; }
-        m.rhs(t + C5 * h, &yt, &mut k5);
+        m.rhs(t + C5 * h, &yt, &mut k5, &mut w);
         for i in 0..n { yt[i] = y[i] + (k1[i] * A61 + k2[i] * A62 + k3[i] * A63 + k4[i] * A64 + k5[i] * A65) * h; }
-        m.rhs(t + h, &yt, &mut k6);
+        m.rhs(t + h, &yt, &mut k6, &mut w);
         for i in 0..n { ynew[i] = y[i] + (k1[i] * A71 + k3[i] * A73 + k4[i] * A74 + k5[i] * A75 + k6[i] * A76) * h; }
-        m.rhs(t + h, &ynew, &mut k7);
+        m.rhs(t + h, &ynew, &mut k7, &mut w);
         stats[0] += 6;
         let mut err = 0.0;
         for i in 0..n {
@@ -257,7 +321,7 @@ fn dopri5(m: &Model, mut y: Vec<C>, stops: &[f64], record: &[bool], rtol: f64, a
                 si += 1;
                 h = hnew.max(h_free);             // a short landing step must not shrink h
                 // H may jump at a breakpoint: restart the FSAL derivative there
-                m.rhs(t, &y, &mut k1); stats[0] += 1;
+                m.rhs(t, &y, &mut k1, &mut w); stats[0] += 1;
             } else {
                 std::mem::swap(&mut k1, &mut k7);   // FSAL
             }
@@ -431,7 +495,8 @@ fn rhs_at<'py>(
                         &l_tone, &l_conj, &g, &diag, n_tone, &seg_tone, &seg_t0, &seg_t1,
                         &seg_off, &eta_vals)?;
     let mut dy = vec![C::new(0.0, 0.0); dim];
-    m.rhs(t, y.as_slice()?, &mut dy);
+    let mut w = m.work();
+    m.rhs(t, y.as_slice()?, &mut dy, &mut w);
     Ok(dy.into_pyarray(py))
 }
 
@@ -451,9 +516,10 @@ fn eta_interp<'py>(
 /// Reusable RHS  f(t, y, eta) = -i H(t) y  for an external integrator (scipy zvode,
 /// i.e. QuTiP's default "adams" method). eta_p(t) is passed in per call, so the
 /// Hamiltonian is evaluated with the exact Python `_eta_at` values.
-#[pyclass]
+#[pyclass(unsendable)]
 struct Rhs {
     m: Model,
+    w: std::cell::RefCell<Work>,
 }
 
 #[pymethods]
@@ -469,7 +535,8 @@ impl Rhs {
     ) -> PyResult<Self> {
         let m = build_model_static(dim, ncol, &l_ptr, &l_row, &l_col, &l_val, &l_freq, &l_amp,
                                    &l_tone, &l_conj, &g, &diag)?;
-        Ok(Self { m })
+        let w = std::cell::RefCell::new(m.work());
+        Ok(Self { m, w })
     }
 
     /// dy (length dim*ncol, column-major blocks) at time t.
@@ -483,13 +550,50 @@ impl Rhs {
             return Err(PyValueError::new_err("eta: too few tones"));
         }
         let mut dy = vec![C::new(0.0, 0.0); y.len()];
-        self.m.rhs_eta(t, eta, y, &mut dy);
+        self.m.rhs_eta(t, eta, y, &mut dy, &mut self.w.borrow_mut());
         Ok(dy.into_pyarray(py))
     }
 }
 
+/// SciPy ZVODE (Adams, MF=10) driven from Rust on the `Rhs` model: states at every
+/// time of `tlist` (row 0 = y0) and the RHS-evaluation count. `eta_fn(t)` must return
+/// the list of eta_p(t) for all tones (the exact Python values).
+#[pyfunction]
+#[pyo3(signature = (rhs, eta_fn, y0, tlist, rtol, atol, nsteps, order=12, first_step=0.0, max_step=0.0, min_step=0.0, hann=None))]
+#[allow(clippy::too_many_arguments)]
+fn zvode_evolve<'py>(py: Python<'py>, rhs: PyRef<'py, Rhs>, eta_fn: Bound<'py, PyAny>,
+                     y0: PyReadonlyArray1<C>, tlist: PyReadonlyArray1<f64>, rtol: f64, atol: f64,
+                     nsteps: i32, order: i32, first_step: f64, max_step: f64, min_step: f64,
+                     hann: Option<Vec<(f64, f64, f64, f64, C)>>)
+                     -> PyResult<(Bound<'py, PyArray2<C>>, u64)> {
+    let hann = hann.map(|v| v.into_iter().map(|(amp, t_g, two_pi, pref, ph)|
+        zvode::HannEta { amp, t_g, two_pi, pref, ph }).collect::<Vec<_>>());
+    let (y0, tl) = (y0.as_slice()?.to_vec(), tlist.as_slice()?.to_vec());
+    if y0.len() != rhs.m.dim * rhs.m.ncol || tl.is_empty() {
+        return Err(PyValueError::new_err("bad y0 / tlist"));
+    }
+    let mut w = rhs.w.borrow_mut();
+    let (out, nfev) = zvode::run(&rhs.m, &mut w, Some(&eta_fn), hann, &y0, &tl, rtol, atol, nsteps,
+                                 order, first_step, max_step, min_step)?;
+    let mut arr = numpy::ndarray::Array2::<C>::zeros((out.len(), y0.len()));
+    for (r, o) in out.iter().enumerate() {
+        for k in 0..o.len() { arr[[r, k]] = o[k]; }
+    }
+    Ok((arr.into_pyarray(py), nfev))
+}
+
+/// Evaluate the Rust raised-cosine eta (for the Python-side bit-for-bit check).
+#[pyfunction]
+fn hann_eta<'py>(py: Python<'py>, spec: (f64, f64, f64, f64, C), t: PyReadonlyArray1<f64>)
+                 -> PyResult<Bound<'py, PyArray1<C>>> {
+    let h = zvode::HannEta { amp: spec.0, t_g: spec.1, two_pi: spec.2, pref: spec.3, ph: spec.4 };
+    Ok(t.as_slice()?.iter().map(|&x| h.at(x)).collect::<Vec<_>>().into_pyarray(py))
+}
+
 #[pymodule]
 fn snail_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(hann_eta, m)?)?;
+    m.add_function(wrap_pyfunction!(zvode_evolve, m)?)?;
     m.add_class::<Rhs>()?;
     m.add_function(wrap_pyfunction!(evolve, m)?)?;
     m.add_function(wrap_pyfunction!(eta_interp, m)?)?;
