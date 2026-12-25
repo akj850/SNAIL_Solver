@@ -15,7 +15,8 @@ run_one() {
     --column-workers 1 --jobs $J --max-drag-channels 0 --envelope-m 3 --offsets=-$d \
     --outdir results/shadow/$tag --out results/shadow/$tag/shadow.h5 \
     > /tmp/akj-shadow-$tag.log 2>&1 < /dev/null
-  echo "$(date +%T) $tag exit=$? $(( $(date +%s) - t0 ))s"
+  rc=$?
+  echo "$(date +%T) $tag exit=$rc $(( $(date +%s) - t0 ))s"
 }
 export -f run_one; export R J
 printf '%s\n' "$@" | xargs -P "$P" -I{} bash -c 'run_one {}'
