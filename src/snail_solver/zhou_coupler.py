@@ -228,12 +228,24 @@ def _fit_virtual_z(U: np.ndarray, U_ideal: np.ndarray) -> np.ndarray:
 # The coupler
 # ===========================================================================
 
-def _rust_engine_on() -> bool:
-    """``SNAIL_ENGINE=rust`` routes the closed-system solves (evolve_state,
-    evolve_trajectory, propagator_columns) through :mod:`snail_solver.rust_engine`.
-    An env var, so pool/joblib workers inherit it. Ignored on the GPU backend."""
+def _engine_mode() -> str:
+    """``SNAIL_ENGINE`` routes the closed-system solves (evolve_state,
+    evolve_trajectory, propagator_columns) through :mod:`snail_solver.rust_engine`:
+    ``rust`` = Rust kernel with its own adaptive DP5(4); ``rust-zvode`` = QuTiP's own
+    integrator (scipy zvode, Adams) driven exactly as sesolve drives it, with the
+    Hamiltonian applied in Rust. An env var, so pool/joblib workers inherit it.
+    Ignored on the GPU backend."""
     import os
-    return os.environ.get("SNAIL_ENGINE", "").lower() == "rust" and not _SOLVER_BACKEND["gpu"]
+    mode = os.environ.get("SNAIL_ENGINE", "").lower()
+    return mode if mode in ("rust", "rust-zvode") and not _SOLVER_BACKEND["gpu"] else ""
+
+
+def _rust_engine_on() -> bool:
+    return _engine_mode() == "rust"
+
+
+def _rust_zvode_on() -> bool:
+    return _engine_mode() == "rust-zvode"
 
 class ZhouCoupler:
     r"""Parametric coupler built from experimental g_n and participations.
@@ -950,6 +962,10 @@ class ZhouCoupler:
             psi, _ = rust_engine.evolve_columns(self, [self.fock_index(init_occupations)],
                                                 t_g, atol=atol, rtol=rtol)
             return psi[:, 0]
+        if _rust_zvode_on():
+            from snail_solver import rust_engine
+            return rust_engine.zvode_final(self, self.fock_index(init_occupations), t_g,
+                                           atol=atol, rtol=rtol, nsteps=nsteps)
         H = self.to_qutip_hamiltonian()
         options = self._qutip_options(atol, rtol, nsteps)
         return self._sesolve_final(H, self.fock_index(init_occupations), t_g, options)
@@ -966,6 +982,11 @@ class ZhouCoupler:
             states, _ = rust_engine.evolve(self, [self.fock_index(init_occupations)],
                                            times, atol=atol, rtol=rtol)
             return states[:, :, 0]
+        if _rust_zvode_on():
+            from snail_solver import rust_engine
+            states, _ = rust_engine.evolve_zvode(self, self.fock_index(init_occupations),
+                                                 times, atol=atol, rtol=rtol, nsteps=nsteps)
+            return states
         H = self.to_qutip_hamiltonian()
         options = self._qutip_options(atol, rtol, nsteps)
         psi0 = self._ket(self.fock_index(init_occupations))
@@ -983,6 +1004,15 @@ class ZhouCoupler:
             from snail_solver import rust_engine
             finals, _ = rust_engine.evolve_columns(self, indices, t_g, atol=atol, rtol=rtol)
             return np.ascontiguousarray(finals[np.ix_(indices, range(4))])
+        if _rust_zvode_on():
+            from snail_solver import rust_engine
+            U = np.zeros((4, 4), dtype=complex)
+            for col, start in enumerate(indices):
+                psi_final = rust_engine.zvode_final(self, start, t_g, atol=atol, rtol=rtol,
+                                                    nsteps=nsteps)
+                for row, end in enumerate(indices):
+                    U[row, col] = psi_final[end]
+            return U
         H = self.to_qutip_hamiltonian()
         options = self._qutip_options(atol, rtol, nsteps)
         U = np.zeros((4, 4), dtype=complex)

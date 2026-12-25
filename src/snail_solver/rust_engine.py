@@ -166,3 +166,72 @@ def evolve_columns(cpl, starts: Sequence[int], t_g: float, **solver: Any):
     """Final states (dim, len(starts)) at t_g, plus solver stats."""
     states, stats = evolve(cpl, starts, [float(t_g)], **solver)
     return states[-1], stats
+
+
+# ---------------------------------------------------------------------------
+# QuTiP-matched mode (SNAIL_ENGINE=rust-zvode)
+#
+# Same integrator as QuTiP 5's default sesolve ("adams" = scipy zvode, Adams
+# order 12), driven exactly as qutip.solver.integrator.scipy_integrator does it:
+# set_initial_value at tlist[0], then ode.integrate(t) for every later output
+# time, outputs normalised (QuTiP's normalize_output=True). Only the right-hand
+# side differs: -i H(t) psi is computed in Rust from the same letters, with
+# eta_p(t) taken from the same `ZhouCoupler._eta` call QuTiP's coefficients
+# use. What remains is floating-point summation order inside H(t) psi.
+# ---------------------------------------------------------------------------
+
+_ZVODE_DEFAULTS = dict(order=12, first_step=0, max_step=0, min_step=0)
+
+
+def _rhs_object(cpl):
+    import snail_rs
+    pk = _pack(cpl)
+    if pk.get("rhs") is None:
+        pk["rhs"] = snail_rs.Rhs(pk["dim"], 1, pk["l_ptr"], pk["l_row"], pk["l_col"],
+                                 pk["l_val"], pk["l_freq"], pk["l_amp"], pk["l_tone"],
+                                 pk["l_conj"], pk["g"], pk["diag"])
+    return pk["rhs"]
+
+
+def evolve_zvode(cpl, start: int, tlist: Sequence[float], *, atol: float = 1e-10,
+                 rtol: float = 1e-8, nsteps: int = 500000, **_ignored: Any
+                 ) -> Tuple[np.ndarray, Dict[str, int]]:
+    """States (len(tlist), dim) of Fock ket `start`, QuTiP-sesolve-matched; plus
+    {"nfev": RHS calls}. tlist[0] is the initial time (QuTiP convention)."""
+    from scipy.integrate import ode
+    tlist = np.asarray(tlist, dtype=float)
+    rhs = _rhs_object(cpl)
+    tones = list(cpl._pump_tones)
+    eta = np.zeros(max(len(tones), 1), dtype=complex)
+    nfev = [0]
+
+    def f(t, y):
+        nfev[0] += 1
+        for p, tone in enumerate(tones):
+            eta[p] = cpl._eta(tone, t)
+        return rhs(t, y, eta)
+
+    dim = int(_pack(cpl)["dim"])
+    y0 = np.zeros(dim, dtype=complex)
+    y0[int(start)] = 1.0
+    solver = ode(f)
+    solver.set_integrator("zvode", method="adams", atol=atol, rtol=rtol,
+                          nsteps=int(nsteps), **_ZVODE_DEFAULTS)
+    solver.set_initial_value(y0, tlist[0])
+    out = [y0.copy()]
+    for t in tlist[1:]:
+        if t != solver.t:
+            solver.integrate(t)
+        if not solver.successful():
+            raise RuntimeError(f"zvode failed (istate {solver._integrator.istate}) at t={t}")
+        out.append(np.array(solver.y, dtype=complex))
+    states = np.array(out)
+    states /= np.linalg.norm(states, axis=1, keepdims=True)      # normalize_output
+    return states, {"nfev": nfev[0]}
+
+
+def zvode_final(cpl, start: int, t_g: float, **solver: Any) -> np.ndarray:
+    """ZhouCoupler._sesolve_final equivalent: same ~5 ns output grid, final state."""
+    n_out = int(np.clip(np.ceil(t_g / 5.0), 1, 4000)) + 1
+    states, _ = evolve_zvode(cpl, start, np.linspace(0.0, t_g, n_out), **solver)
+    return states[-1]

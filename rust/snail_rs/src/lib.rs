@@ -112,11 +112,10 @@ struct Model {
 
 impl Model {
     #[inline]
-    fn x_values(&self, t: f64, xv: &mut [C]) {
+    fn x_values(&self, t: f64, eta_now: &[C], xv: &mut [C]) {
         for v in xv.iter_mut() {
             *v = C::new(0.0, 0.0);
         }
-        let eta_now: Vec<C> = self.etas.iter().map(|e| e.at(t)).collect();
         for l in 0..self.letter_slots.len() {
             let mut c = C::from_polar(self.amp[l], -self.freq[l] * t);
             if self.tone[l] >= 0 {
@@ -142,8 +141,14 @@ impl Model {
 
     /// dy = -i H(t) y for each column (column-major blocks of length dim).
     fn rhs(&self, t: f64, y: &[C], dy: &mut [C]) {
+        let eta_now: Vec<C> = self.etas.iter().map(|e| e.at(t)).collect();
+        self.rhs_eta(t, &eta_now, y, dy);
+    }
+
+    /// As `rhs`, with eta_p(t) supplied by the caller (exact `_eta_at` values).
+    fn rhs_eta(&self, t: f64, eta_now: &[C], y: &[C], dy: &mut [C]) {
         let mut xv = vec![C::new(0.0, 0.0); self.col_idx.len()];
-        self.x_values(t, &mut xv);
+        self.x_values(t, eta_now, &mut xv);
         let nmax = self.g.len() - 1;
         let mut acc = vec![C::new(0.0, 0.0); self.dim];
         let mut tmp = vec![C::new(0.0, 0.0); self.dim];
@@ -267,6 +272,7 @@ fn dopri5(m: &Model, mut y: Vec<C>, stops: &[f64], record: &[bool], rtol: f64, a
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 fn build_model(
     dim: usize, ncol: usize,
     l_ptr: &PyReadonlyArray1<i64>, l_row: &PyReadonlyArray1<i64>, l_col: &PyReadonlyArray1<i64>,
@@ -275,6 +281,25 @@ fn build_model(
     diag: &PyReadonlyArray1<C>, n_tone: usize, seg_tone: &PyReadonlyArray1<i64>,
     seg_t0: &PyReadonlyArray1<f64>, seg_t1: &PyReadonlyArray1<f64>, seg_off: &PyReadonlyArray1<i64>,
     eta_vals: &PyReadonlyArray1<C>,
+) -> PyResult<Model> {
+    let mut m = build_model_static(dim, ncol, l_ptr, l_row, l_col, l_val, l_freq, l_amp,
+                                   l_tone, l_conj, g, diag)?;
+    let (st, s0, s1, so, sv) = (seg_tone.as_slice()?, seg_t0.as_slice()?, seg_t1.as_slice()?,
+                                seg_off.as_slice()?, eta_vals.as_slice()?);
+    m.etas = (0..n_tone as i64)
+        .map(|p| tone_table(p, st, s0, s1, so, sv))
+        .collect::<PyResult<Vec<_>>>()?;
+    Ok(m)
+}
+
+/// Letters, polynomial and diagonal only (no eta tables).
+#[allow(clippy::too_many_arguments)]
+fn build_model_static(
+    dim: usize, ncol: usize,
+    l_ptr: &PyReadonlyArray1<i64>, l_row: &PyReadonlyArray1<i64>, l_col: &PyReadonlyArray1<i64>,
+    l_val: &PyReadonlyArray1<C>, l_freq: &PyReadonlyArray1<f64>, l_amp: &PyReadonlyArray1<f64>,
+    l_tone: &PyReadonlyArray1<i64>, l_conj: &PyReadonlyArray1<bool>, g: &PyReadonlyArray1<f64>,
+    diag: &PyReadonlyArray1<C>,
 ) -> PyResult<Model> {
     let l_ptr = l_ptr.as_slice()?;
     let (l_row, l_col, l_val) = (l_row.as_slice()?, l_col.as_slice()?, l_val.as_slice()?);
@@ -307,11 +332,6 @@ fn build_model(
             .collect();
         letter_slots.push(s);
     }
-    let (st, s0, s1, so, sv) = (seg_tone.as_slice()?, seg_t0.as_slice()?, seg_t1.as_slice()?,
-                                seg_off.as_slice()?, eta_vals.as_slice()?);
-    let etas = (0..n_tone as i64)
-        .map(|p| tone_table(p, st, s0, s1, so, sv))
-        .collect::<PyResult<Vec<_>>>()?;
     if diag.len() != dim {
         return Err(PyValueError::new_err("dimension mismatch"));
     }
@@ -327,7 +347,7 @@ fn build_model(
         conj: l_conj.as_slice()?.to_vec(),
         g: g.as_slice()?.to_vec(),
         diag: diag.as_slice()?.to_vec(),
-        etas,
+        etas: Vec::new(),
     })
 }
 
@@ -428,8 +448,49 @@ fn eta_interp<'py>(
     Ok(v.into_pyarray(py))
 }
 
+/// Reusable RHS  f(t, y, eta) = -i H(t) y  for an external integrator (scipy zvode,
+/// i.e. QuTiP's default "adams" method). eta_p(t) is passed in per call, so the
+/// Hamiltonian is evaluated with the exact Python `_eta_at` values.
+#[pyclass]
+struct Rhs {
+    m: Model,
+}
+
+#[pymethods]
+impl Rhs {
+    #[new]
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        dim: usize, ncol: usize,
+        l_ptr: PyReadonlyArray1<i64>, l_row: PyReadonlyArray1<i64>, l_col: PyReadonlyArray1<i64>,
+        l_val: PyReadonlyArray1<C>, l_freq: PyReadonlyArray1<f64>, l_amp: PyReadonlyArray1<f64>,
+        l_tone: PyReadonlyArray1<i64>, l_conj: PyReadonlyArray1<bool>, g: PyReadonlyArray1<f64>,
+        diag: PyReadonlyArray1<C>,
+    ) -> PyResult<Self> {
+        let m = build_model_static(dim, ncol, &l_ptr, &l_row, &l_col, &l_val, &l_freq, &l_amp,
+                                   &l_tone, &l_conj, &g, &diag)?;
+        Ok(Self { m })
+    }
+
+    /// dy (length dim*ncol, column-major blocks) at time t.
+    fn __call__<'py>(&self, py: Python<'py>, t: f64, y: PyReadonlyArray1<C>,
+                     eta: PyReadonlyArray1<C>) -> PyResult<Bound<'py, PyArray1<C>>> {
+        let (y, eta) = (y.as_slice()?, eta.as_slice()?);
+        if y.len() != self.m.dim * self.m.ncol {
+            return Err(PyValueError::new_err("state length mismatch"));
+        }
+        if self.m.tone.iter().any(|&p| p >= 0 && p as usize >= eta.len()) {
+            return Err(PyValueError::new_err("eta: too few tones"));
+        }
+        let mut dy = vec![C::new(0.0, 0.0); y.len()];
+        self.m.rhs_eta(t, eta, y, &mut dy);
+        Ok(dy.into_pyarray(py))
+    }
+}
+
 #[pymodule]
 fn snail_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<Rhs>()?;
     m.add_function(wrap_pyfunction!(evolve, m)?)?;
     m.add_function(wrap_pyfunction!(eta_interp, m)?)?;
     m.add_function(wrap_pyfunction!(rhs_at, m)?)?;
