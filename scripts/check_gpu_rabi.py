@@ -16,6 +16,7 @@ from snail_solver import find_stark_resonance as FSR, gpu_rabi, rust_engine as R
 dev = sys.argv[1]
 n_rows = int(sys.argv[2]) if len(sys.argv) > 2 else 3
 n_off = int(sys.argv[3]) if len(sys.argv) > 3 else 3
+stride = int(sys.argv[4]) if len(sys.argv) > 4 else 1      # check every stride-th vs Rust
 cfg = scan_config(load_device(dev), max_drag_channels=0, envelope_m=3)
 cfg = config_at_wp(cfg, 1.636, branch="above", levels=16)
 solver = {"atol": 1e-10, "rtol": 1e-8, "nsteps": 500000}
@@ -32,7 +33,7 @@ got = gpu_rabi.prefetch(args)
 t_gpu = time.perf_counter() - t0
 import pickle
 worst_s = worst_p = 0.0; t_cpu = 0.0
-for a in args:
+for a in args[::stride]:
     config, eta_op, wp_offset, times, solv, spec, build_kw = a
     cpl, _ = FSR.build_chevron_coupler(config, eta_op, wp_offset, float(times[-1]), spec_abs_GHz=spec, **build_kw)
     init = [0] * cpl.n_modes; init[1] = 1; tgt = [0] * cpl.n_modes; tgt[0] = 1
@@ -43,5 +44,7 @@ for a in args:
     ref = FSR.population_channels(cpl, ref_states, init, tgt)
     g = got[pickle.dumps(a)]
     worst_p = max(worst_p, float(np.max(np.abs(g - ref))))
-print(f"{len(args)} trajectories: GPU batch {t_gpu:.1f} s, CPU (Rust, 1 core) {t_cpu:.1f} s; "
+n_chk = len(args[::stride])
+print(f"{len(args)} trajectories: GPU batch {t_gpu:.1f} s; {n_chk} checked vs Rust (1 core, "
+      f"{t_cpu / n_chk:.2f} s/trajectory -> {t_cpu / n_chk * len(args):.0f} core-s for all); "
       f"max |population channel diff| {worst_p:.2e}")
