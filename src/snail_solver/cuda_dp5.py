@@ -127,10 +127,16 @@ def solve(items: Sequence[Dict[str, Any]], rtol: float, atol: float,
     out: List[Any] = [None] * len(items)
     errs: List[BaseException] = []
 
+    # SNAIL_CUDA_CHUNK caps trajectories per launch (bounds device memory: the states at
+    # every landing are kept, ~1.2 MB per trajectory at dim 432); 0 = one launch per GPU
+    cap = int(os.environ.get("SNAIL_CUDA_CHUNK", "0"))
+
     def work(d):
         try:
-            if len(chunks[d]):
-                _run_chunk(lib, d, pk, items, chunks[d], rtol, atol, threads, out, info)
+            idx = chunks[d]
+            step = cap if cap > 0 else max(len(idx), 1)
+            for k in range(0, len(idx), step):
+                _run_chunk(lib, d, pk, items, idx[k:k + step], rtol, atol, threads, out, info)
         except BaseException as e:                         # noqa: BLE001 -- re-raised below
             errs.append(e)
 
@@ -145,6 +151,6 @@ def solve(items: Sequence[Dict[str, Any]], rtol: float, atol: float,
         assert out[i].shape[0] == len(it["times"])
     st = info["steps"]
     log(f"  gpu rabi [cuda]: {len(items)} trajectories on {ndev} device(s): "
-        f"{time.perf_counter() - t0:.1f} s (kernel {max(info['ms']) / 1e3:.1f} s; "
+        f"{time.perf_counter() - t0:.1f} s (kernel {sum(info['ms']) / 1e3:.1f} s summed; "
         f"steps/trajectory {int(np.min(st))}-{int(np.max(st))})")
     return out
