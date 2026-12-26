@@ -110,11 +110,9 @@ def build_chevron_coupler(config: Dict[str, Any], eta_op: float,
               int(config["coupler_levels"])]
     participations = {0: float(config["lam_a"]), 1: float(config["lam_b"])}
     anharm = {0: aq, 1: aq}
-    if spec_abs_GHz is not None:                    # add the spectator as a 4th mode
-        freqs.append(float(spec_abs_GHz))
-        levels.append(int(config.get("spec_levels", 3)))
-        participations[3] = float(config["lam_b"])           # spectator participation = lam_b
-        anharm[3] = float(config.get("anharm_spec_GHz", 0.0))
+    # spectators as modes 3, 4, ... (legacy spec_abs_GHz first, then config["spectators"])
+    from snail_solver.device_utils import append_spectators
+    append_spectators(freqs, levels, participations, anharm, config, spec_abs_GHz)
 
     cpl = ZhouCoupler(mode_freqs_GHz=freqs, coupler_index=2,
                       participations=participations,

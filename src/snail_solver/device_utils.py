@@ -25,6 +25,47 @@ def load_device(path: str) -> Dict[str, Any]:
     return config
 
 
+def spectator_modes(config: Dict[str, Any],
+                    spec_abs_GHz: Optional[float] = None) -> List[Dict[str, Any]]:
+    """Spectator modes appended after (a, b, coupler), in mode order 3, 4, ...
+
+    The legacy single spectator ``spec_abs_GHz`` (participation lam_b, ``spec_levels``
+    levels, ``anharm_spec_GHz``) comes first, then each entry of the optional
+    ``config["spectators"]`` list: ``{"freq_GHz": f, "lam": ..., "anharm_GHz": ...,
+    "levels": ...}``, where any missing field takes the same defaults as the legacy
+    spectator. No list and no ``spec_abs_GHz`` -> [] (the bare pair, unchanged).
+
+    Every spectator starts and is read in |0>. Runs with a spectator list need their
+    own results directory: column cache keys do not include the device's modes.
+    """
+    lam = float(config["lam_b"])
+    levels = int(config.get("spec_levels", 3))
+    anharm = float(config.get("anharm_spec_GHz", 0.0))
+    out = []
+    if spec_abs_GHz is not None:
+        out.append({"freq_GHz": float(spec_abs_GHz), "lam": lam, "anharm_GHz": anharm,
+                    "levels": levels})
+    for s in config.get("spectators") or []:
+        out.append({"freq_GHz": float(s["freq_GHz"]), "lam": float(s.get("lam", lam)),
+                    "anharm_GHz": float(s.get("anharm_GHz", anharm)),
+                    "levels": int(s.get("levels", levels))})
+    return out
+
+
+def append_spectators(freqs: List[float], levels: List[int],
+                      participations: Dict[int, float], anharm: Dict[int, float],
+                      config: Dict[str, Any], spec_abs_GHz: Optional[float] = None) -> int:
+    """Append :func:`spectator_modes` to the mode lists in place; returns their number."""
+    specs = spectator_modes(config, spec_abs_GHz)
+    for s in specs:
+        k = len(freqs)
+        freqs.append(s["freq_GHz"])
+        levels.append(s["levels"])
+        participations[k] = s["lam"]
+        anharm[k] = s["anharm_GHz"]
+    return len(specs)
+
+
 def parse_chirp_arg(text: Optional[str]) -> Optional[List[float]]:
     """Parse a ``--chirp-GHz`` value (delta(t)/2pi Legendre coefficients in GHz,
     e.g. ``"0,0,-0.004"``), shared by every tool that takes the flag.
@@ -212,11 +253,8 @@ def build_coupler(config: Dict[str, Any], t_g: float, amp_scale: float,
     freqs = [wa, wb, ws]
     participations = {0: float(config["lam_a"]), 1: float(config["lam_b"])}
     anharm = {0: aq, 1: aq}
-    if spec_abs_GHz is not None:                    # add the spectator as a 4th mode
-        freqs.append(float(spec_abs_GHz))
-        levels.append(int(config.get("spec_levels", 3)))
-        participations[3] = float(config["lam_b"])              # spectator participation = lam_b
-        anharm[3] = float(config.get("anharm_spec_GHz", 0.0))
+    # spectators as modes 3, 4, ... (legacy spec_abs_GHz first, then config["spectators"])
+    append_spectators(freqs, levels, participations, anharm, config, spec_abs_GHz)
     cpl = ZhouCoupler(mode_freqs_GHz=freqs, coupler_index=2,
                       participations=participations, nonlinearities=nonlin, levels=levels,
                       anharmonicities_GHz=anharm)
@@ -273,7 +311,7 @@ def transfer_probability(config: Dict[str, Any], t_g: float, amp_scale: float,
                                     chirp_coeffs_GHz=chirp_coeffs_GHz,
                                     drag_n_pump=drag_n_pump,
                                     drag_channels=drag_channels)
-    tail = [0] if spec_abs_GHz is not None else []       # spectator stays in |0>
+    tail = [0] * len(spectator_modes(config, spec_abs_GHz))   # spectators stay in |0>
     state = cpl.evolve_state([1, 0, 0] + tail, t_g, **solver)
     return float(np.abs(state[cpl.fock_index([0, 1, 0] + tail)]) ** 2)
 
