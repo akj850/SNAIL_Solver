@@ -626,8 +626,20 @@ class ZhouCoupler:
         list of (float, tuple, ndarray)
             (exact Omega in rad/ns, pump signature, constant operator) per group.
         """
+        import scipy.sparse as sp
         cutoff_rad = abs(cutoff_GHz) * TWO_PI
-        letters = self._flux_letters()
+        # Products and sums are formed with sparse matrices and returned dense, as
+        # before. Exact: every letter (a ladder operator or the identity) has at most
+        # one nonzero per row, so each entry of a product is a single product of
+        # factors (the dense matmul only adds exact zeros to it), and each group sums
+        # the same contributions in the same order. Dense products cost O(dim^3)
+        # each: ~190 s per column at 4 transmons, ~1 s sparse.
+        sparse_of: Dict[int, Any] = {}
+        letters = []
+        for op, carrier, amp, pump_key in self._flux_letters():
+            if id(op) not in sparse_of:
+                sparse_of[id(op)] = sp.csr_matrix(np.asarray(op))
+            letters.append((sparse_of[id(op)], carrier, amp, pump_key))
 
         # group by (rounded Omega, pump signature); accumulate the operator and
         # remember the exact Omega for phase-accurate evaluation.
@@ -641,11 +653,11 @@ class ZhouCoupler:
                 key = (round(net_freq, 6), signature)
                 contribution = (g * amplitude) * operator
                 if key in groups:
-                    groups[key][0] += contribution
+                    groups[key][0] = groups[key][0] + contribution
                 else:
                     groups[key] = [contribution, net_freq]   # [operator_sum, exact Omega]
 
-        return [(exact_omega, key[1], operator_sum)
+        return [(exact_omega, key[1], np.asarray(operator_sum.toarray()))
                 for key, (operator_sum, exact_omega) in groups.items()]
 
     @staticmethod
