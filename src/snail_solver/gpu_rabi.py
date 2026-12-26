@@ -223,6 +223,9 @@ def solve(items: Sequence[Dict[str, Any]], rtol: float, atol: float,
     the single tone), y0 (dim,), times (sorted, times[0] == 0), stops/rec (landing times:
     outputs and envelope breakpoints; rec = output slot or -1). Returns the states at
     every time, (len(times), dim) each."""
+    if os.environ.get("SNAIL_GPU_KERNEL", "jax").lower() == "cuda":
+        from snail_solver import cuda_dp5               # fused per-trajectory CUDA kernel
+        return cuda_dp5.solve(items, rtol, atol, log=log)
     import jax
     jax.config.update("jax_enable_x64", True)
     st = items[0]["st"]
