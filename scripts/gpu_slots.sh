@@ -13,6 +13,20 @@ for _k in 0 1 2 3 4 5 6; do SLOTS+=("lcs-akj-08.syr.edu:$_k:1"); done
 NSH=40
 remote=(lcs-akj-05.syr.edu lcs-akj-07.syr.edu lcs-akj-08.syr.edu)
 export HOSTS="lcs-akj-05.syr.edu $(hostname) lcs-akj-07.syr.edu lcs-akj-08.syr.edu"
+# GPU_SLOTS_OVERRIDE="host:dev:shares ...": replace the slot table above (e.g. the DGX, or one
+# slot per GPU for an orchestrator). NSH, remote and HOSTS follow from it; a host equal to
+# $(hostname) is local. Unset = the table above, unchanged.
+if [[ -n "${GPU_SLOTS_OVERRIDE:-}" ]]; then
+    read -r -a SLOTS <<< "$GPU_SLOTS_OVERRIDE"
+    NSH=0 remote=() _hs=()
+    for _s in "${SLOTS[@]}"; do
+        IFS=: read -r _h _d _w <<< "$_s"
+        NSH=$((NSH + _w))
+        [[ " ${_hs[*]} " == *" $_h "* ]] || _hs+=("$_h")
+    done
+    for _h in "${_hs[@]}"; do [[ "$_h" == "$(hostname)" ]] || remote+=("$_h"); done
+    export HOSTS="${_hs[*]}"
+fi
 # GPU_EXCLUDE="lcs-akj-08.syr.edu ...": leave those boxes out (slots, remotes, sync hosts); NSH
 # becomes the remaining share count, so shard files are s<i>of<NSH>gpu.jsonl with that NSH.
 if [[ -n "${GPU_EXCLUDE:-}" ]]; then
