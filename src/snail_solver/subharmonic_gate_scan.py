@@ -579,8 +579,17 @@ def solve_column(config: Dict[str, Any], col: Dict[str, Any],
     # does not travel via rec["drag_beat_GHz"], so omitting it scores an UN-DRAGGED
     # pulse. The flat reference passes chirp `[]` (None would inherit the config
     # chirp) but drag_channels None -- `[]` and None are equivalent there.
-    chirped = score_gate(scfg, rec, chirp, solver=solver, drag_channels=used)
-    flat = score_gate(scfg, rec, [], solver=solver, drag_channels=None)
+    if int(jobs) > 1:
+        # parallel mode: the two independent scores at once (same calls, same results)
+        from concurrent.futures import ProcessPoolExecutor
+        from snail_solver import gpu_rabi
+        with ProcessPoolExecutor(max_workers=2, mp_context=gpu_rabi.pool_context()) as ex:
+            f_chirped = ex.submit(_score_gate_call, (scfg, rec, chirp, solver, used))
+            f_flat = ex.submit(_score_gate_call, (scfg, rec, [], solver, None))
+            chirped, flat = f_chirped.result(), f_flat.result()
+    else:
+        chirped = score_gate(scfg, rec, chirp, solver=solver, drag_channels=used)
+        flat = score_gate(scfg, rec, [], solver=solver, drag_channels=None)
 
     stages = out["stages"]
     law = stages.get("ridge_law") or {}
@@ -626,6 +635,13 @@ def solve_column(config: Dict[str, Any], col: Dict[str, Any],
         row["fidelity"]["F_avg"] or 0.0, row["coherence"]["eps_incoherent"])
     row["infidelity_coherent"] = float(1.0 - (row["fidelity"]["F_avg"] or 0.0))
     return row
+
+
+def _score_gate_call(a):
+    """tune_up_sweep.score_gate in a pool worker (module level: picklable)."""
+    from snail_solver.tune_up_sweep import score_gate
+    scfg, rec, chirp, solver, drag_channels = a
+    return score_gate(scfg, rec, chirp, solver=solver, drag_channels=drag_channels)
 
 
 def save_column_rabi(cache_path: str, row: Dict[str, Any],

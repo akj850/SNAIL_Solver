@@ -1260,7 +1260,7 @@ def length_rabi(config: Dict[str, Any], target_eta: float,
                 solver: Optional[Dict[str, Any]] = None,
                 refine: bool = True, extend: bool = True,
                 max_t_g_factor: float = 2.0, min_t_g_factor: float = 0.5,
-                extend_rounds: int = 6,
+                extend_rounds: int = 6, jobs: int = 0,
                 logger: Optional[logging.Logger] = None) -> Dict[str, Any]:
     """Step 4: sweep the gate LENGTH at fixed peak |eta| and find the full swap.
 
@@ -1297,7 +1297,49 @@ def length_rabi(config: Dict[str, Any], target_eta: float,
             drag_n_pump=drag_n_pump, drag_channels=drag_channels)
 
     grid = np.sort(np.asarray(grid, dtype=float))
-    P = np.array([score(t) for t in grid])
+    # jobs > 1: the independent lengths of each round run in a process pool (the same
+    # transfer_probability call per length, so every P is identical to the serial loop)
+    pool = None
+    if int(jobs) > 1:
+        from concurrent.futures import ProcessPoolExecutor
+        from snail_solver import gpu_rabi
+        pool = ProcessPoolExecutor(max_workers=min(int(jobs), 9),
+                                   mp_context=gpu_rabi.pool_context())
+    common = (config, float(target_eta), float(wp_offset_GHz), solver, spec_abs_GHz,
+              drag_beat_GHz, chirp_coeffs_GHz, int(drag_n_pump), drag_channels)
+
+    def score_many(ts) -> List[float]:
+        ts = [float(t) for t in ts]
+        if pool is None or len(ts) < 2:
+            return [score(t) for t in ts]
+        return list(pool.map(_length_score, [(t,) + common for t in ts]))
+
+    try:
+        return _length_scan(grid, score, score_many, t_g0, extend, max_t_g_factor,
+                            min_t_g_factor, extend_rounds, refine, config, target_eta,
+                            logger)
+    finally:
+        if pool is not None:
+            pool.shutdown()
+
+
+def _length_score(a) -> float:
+    """One length of :func:`length_rabi`, in a pool worker (module level: picklable)."""
+    from snail_solver.device_utils import transfer_probability
+    (t_g, config, target_eta, wp_offset_GHz, solver, spec_abs_GHz, drag_beat_GHz,
+     chirp_coeffs_GHz, drag_n_pump, drag_channels) = a
+    return transfer_probability(
+        config, float(t_g), fixed_eta_amp_scale(config, float(t_g), target_eta),
+        wp_offset_GHz, solver, spec_abs_GHz=spec_abs_GHz,
+        drag_beat_GHz=drag_beat_GHz, chirp_coeffs_GHz=chirp_coeffs_GHz,
+        drag_n_pump=drag_n_pump, drag_channels=drag_channels)
+
+
+def _length_scan(grid, score, score_many, t_g0, extend, max_t_g_factor, min_t_g_factor,
+                 extend_rounds, refine, config, target_eta, logger) -> Dict[str, Any]:
+    """The body of :func:`length_rabi` (coarse grid, edge extension, refinement)."""
+    from snail_solver.device_utils import maximize_1d
+    P = np.array(score_many(grid))
     k = int(np.argmax(P))
     nfev = int(grid.size)
     if logger:
@@ -1315,7 +1357,7 @@ def length_rabi(config: Dict[str, Any], target_eta: float,
                 if new_t.size == 0:
                     break
                 grid = np.concatenate([grid, new_t])
-                P = np.concatenate([P, [score(t) for t in new_t]])
+                P = np.concatenate([P, score_many(new_t)])
                 where = "upper"
             else:
                 new_t = grid[0] - step * np.arange(1.0, 4.0)
@@ -1323,7 +1365,7 @@ def length_rabi(config: Dict[str, Any], target_eta: float,
                 if new_t.size == 0:
                     break
                 grid = np.concatenate([new_t, grid])
-                P = np.concatenate([[score(t) for t in new_t], P])
+                P = np.concatenate([score_many(new_t), P])
                 where = "lower"
             nfev += int(new_t.size)
             k = int(np.argmax(P))
@@ -1343,7 +1385,8 @@ def length_rabi(config: Dict[str, Any], target_eta: float,
                     f"charged by total_infidelity, not by this transfer score.")
     if refine and not railed:
         lo, hi = float(grid[k - 1]), float(grid[k + 1])
-        best_t, best_P, n = maximize_1d(score, lo, hi, n_points=7, n_refine=2)
+        best_t, best_P, n = maximize_1d(score, lo, hi, n_points=7, n_refine=2,
+                                        map_fn=score_many)
         nfev += int(n)
     if railed and logger:
         logger.info(f"  length: STILL railed at t_g={best_t:.3f} ns "
@@ -1951,7 +1994,7 @@ def run_tune_up(config: Dict[str, Any], target_eta: float, *,
                              chirp_coeffs_GHz=chirp, drag_beat_GHz=drag_beat_GHz,
                              drag_n_pump=drag_n_pump, drag_channels=drag_channels,
                              spec_abs_GHz=spec_abs_GHz,
-                             solver=solver, logger=log,
+                             solver=solver, logger=log, jobs=jobs,
                              t_g_grid=t_g0 * np.linspace(float(tg_lo), float(tg_hi),
                                                          int(tg_points)))
         t_g = float(length["t_g_ns"])

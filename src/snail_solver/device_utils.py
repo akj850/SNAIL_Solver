@@ -317,9 +317,16 @@ def transfer_probability(config: Dict[str, Any], t_g: float, amp_scale: float,
 
 
 def maximize_1d(func: Callable[[float], float], lo: float, hi: float,
-                n_points: int = 7, n_refine: int = 2) -> Tuple[float, float, int]:
+                n_points: int = 7, n_refine: int = 2,
+                map_fn: Optional[Callable[[List[float]], List[float]]] = None
+                ) -> Tuple[float, float, int]:
     """Maximize a unimodal `func` on [lo, hi]: an `n_points` grid, then `n_refine`
     zoom-ins to +/- one step around the best point. Deterministic and cache-backed.
+
+    `map_fn`, if given, evaluates a list of x at once (e.g. in a process pool) and must
+    return ``[func(x) for x in xs]``; each round's uncached points go through it first.
+    The comparisons then run in the same order on the same values, so the result is
+    identical to the serial search.
 
     Returns (best x, best func(x), number of distinct evaluations).
     """
@@ -333,6 +340,15 @@ def maximize_1d(func: Callable[[float], float], lo: float, hi: float,
 
     best_x, best_f = lo, -np.inf
     for _ in range(n_refine + 1):
+        if map_fn is not None:
+            todo, seen = [], set()
+            for x in np.linspace(lo, hi, n_points):
+                key = round(float(x), 10)
+                if key not in cache and key not in seen:
+                    seen.add(key); todo.append(float(x))
+            if len(todo) > 1:
+                for x, v in zip(todo, map_fn(todo)):
+                    cache[round(x, 10)] = v
         for x in np.linspace(lo, hi, n_points):
             value = evaluate(float(x))
             if value > best_f:
