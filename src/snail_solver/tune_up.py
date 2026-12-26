@@ -1835,12 +1835,24 @@ def run_tune_up(config: Dict[str, Any], target_eta: float, *,
                 else 2.0 * float(span_linewidths) * 1e3 / (2.0 * float(t_g)))
         offs = (np.linspace(-span / 2e3, span / 2e3, int(wp_points))
                 + float(wp_offset))
-        chev = FSR.scan(config, float(t_g),
-                        fixed_eta_amp_scale(config, float(t_g), target_eta), offs,
+        amp = fixed_eta_amp_scale(config, float(t_g), target_eta)
+        from snail_solver import gpu_rabi
+        if gpu_rabi.enabled():
+            # the shaped chevron's offset solves on the GPU too (scheduling only: scan
+            # takes a prefetched result only on an exact argument match)
+            FSR.prefetch([dict(config=config, t_g=float(t_g), amp_scale=amp, offsets_GHz=offs,
+                               window_ns=1.05 * float(t_g), n_time=int(n_time), solver=solver,
+                               spec_abs_GHz=spec_abs_GHz, shape="raised_cosine",
+                               drag_beat_GHz=drag_beat_GHz, chirp_coeffs_GHz=list(chirp),
+                               drag_n_pump=drag_n_pump, drag_channels=drag_channels)],
+                         n_jobs=jobs)
+        chev = FSR.scan(config, float(t_g), amp, offs,
                         1.05 * float(t_g), int(n_time), solver, n_jobs=jobs,
                         spec_abs_GHz=spec_abs_GHz, shape="raised_cosine",
                         drag_beat_GHz=drag_beat_GHz, chirp_coeffs_GHz=list(chirp),
                         drag_n_pump=drag_n_pump, drag_channels=drag_channels)
+        if gpu_rabi.enabled():
+            FSR.clear_prefetch()
         return float(chev["resonance_offset_GHz"]) - float(wp_offset)
 
     def drop_swept(coeffs, t_g: float, carrier_GHz: float, it: int,
