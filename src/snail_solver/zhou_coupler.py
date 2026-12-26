@@ -96,6 +96,11 @@ from snail_solver.envelope import (  # noqa: F401
 
 TWO_PI: float = 2.0 * np.pi
 
+# ZhouCoupler._structure_ops: dense ladder/anharmonic operators per (dims, anharm),
+# shared read-only across couplers (a few structures per process; bounded)
+_STRUCTURE_CACHE: Dict[Tuple, Dict[str, Any]] = {}
+_STRUCTURE_CACHE_MAX = 4
+
 # --- solver backend (CPU QuTiP by default; GPU via qutip-jax / diffrax) -------
 # Operators as `jaxdia`, states as dense `jax`, diffrax integrator (QuTiP 5,
 # Lambert et al., arXiv:2412.04705).
@@ -326,20 +331,15 @@ class ZhouCoupler:
                     raise ValueError(f"anharmonicity index {index} out of range.")
                 self.anharm[int(index)] = float(value) * TWO_PI
 
-        # embedded ladder operators (dense, mixed-radix), built once
-        self.a_ops: List[np.ndarray] = [self._embed(self._annihilation(self.dims[i]), i)
-                                        for i in range(self.n_modes)]
-        self.ad_ops: List[np.ndarray] = [op.conj().T for op in self.a_ops]
-        self.identity: np.ndarray = np.eye(self.dim, dtype=complex)
-
+        # embedded ladder operators (dense, mixed-radix) and the static anharmonicity,
+        # built once per (dims, anharm) and shared read-only (see _structure_ops)
+        ops = self._structure_ops()
+        self.a_ops: List[np.ndarray] = ops["a_ops"]
+        self.ad_ops: List[np.ndarray] = ops["ad_ops"]
+        self.identity: np.ndarray = ops["identity"]
         # static anharmonicity  sum_i (alpha_i/2) n_i (n_i - 1): number-diagonal, so
         # it enters the interaction picture unchanged (Omega = 0).
-        self._anharm_op: np.ndarray = np.zeros((self.dim, self.dim), dtype=complex)
-        for i in range(self.n_modes):
-            if self.anharm[i] != 0.0:
-                d = self.dims[i]
-                local = np.diag([float(k * (k - 1)) for k in range(d)]).astype(complex)
-                self._anharm_op = self._anharm_op + 0.5 * self.anharm[i] * self._embed(local, i)
+        self._anharm_op: np.ndarray = ops["anharm_op"]
 
         # time-independent (mode) letters of X_S(t), from the flux definition (snail_flux);
         # _flux_letters() adds the pumps
@@ -385,6 +385,33 @@ class ZhouCoupler:
     # =========================================================================
 
     # -- mode-space construction -------------------------------------------
+    def _structure_ops(self) -> Dict[str, Any]:
+        """a_ops, ad_ops, identity and the anharmonic operator: they depend only on
+        (dims, anharm), so they are built once per pair and shared by every coupler
+        with that structure (a calibration builds thousands; at 5 transmons each dense
+        operator is ~240 MB). Arrays are read-only: the build is the same code as
+        before, so a shared copy is bit-identical to a fresh one."""
+        key = (tuple(self.dims), tuple(float(a) for a in self.anharm))
+        ops = _STRUCTURE_CACHE.get(key)
+        if ops is None:
+            a_ops = [self._embed(self._annihilation(self.dims[i]), i)
+                     for i in range(self.n_modes)]
+            ad_ops = [op.conj().T for op in a_ops]
+            identity = np.eye(self.dim, dtype=complex)
+            anharm_op = np.zeros((self.dim, self.dim), dtype=complex)
+            for i in range(self.n_modes):
+                if self.anharm[i] != 0.0:
+                    d = self.dims[i]
+                    local = np.diag([float(k * (k - 1)) for k in range(d)]).astype(complex)
+                    anharm_op = anharm_op + 0.5 * self.anharm[i] * self._embed(local, i)
+            for arr in [*a_ops, *ad_ops, identity, anharm_op]:
+                arr.setflags(write=False)
+            ops = dict(a_ops=a_ops, ad_ops=ad_ops, identity=identity, anharm_op=anharm_op)
+            if len(_STRUCTURE_CACHE) >= _STRUCTURE_CACHE_MAX:
+                _STRUCTURE_CACHE.pop(next(iter(_STRUCTURE_CACHE)))
+            _STRUCTURE_CACHE[key] = ops
+        return {k: (list(v) if isinstance(v, list) else v) for k, v in ops.items()}
+
     @staticmethod
     def _annihilation(d: int) -> np.ndarray:
         """Annihilation operator on a single d-level mode."""

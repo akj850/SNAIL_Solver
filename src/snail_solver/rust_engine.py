@@ -33,14 +33,35 @@ N_MAX_STEPS = 50_000_000
 _PACK: Dict[str, Any] = {"cpl": None, "pack": None}
 
 
+_TRIPLETS: Dict[int, Tuple[Any, np.ndarray, np.ndarray, np.ndarray]] = {}
+
+
+def _triplets(op: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """(rows, cols, values) of the nonzeros of a dense operator. Read-only operators
+    are the shared structure operators of ZhouCoupler._structure_ops: their nonzeros
+    are found once and reused (the entry keeps the array alive, so its id is stable).
+    Same np.nonzero order and values as computing them fresh."""
+    if not op.flags.writeable:
+        hit = _TRIPLETS.get(id(op))
+        if hit is not None and hit[0] is op:
+            return hit[1], hit[2], hit[3]
+    r, c = np.nonzero(op)
+    v = op[r, c]
+    if not op.flags.writeable:
+        if len(_TRIPLETS) > 256:
+            _TRIPLETS.clear()
+        _TRIPLETS[id(op)] = (op, r, c, v)
+    return r, c, v
+
+
 def _static_pack(cpl) -> Dict[str, Any]:
     """Letters, g_n and the anharmonic diagonal (time- and pulse-independent)."""
     ptr, rows, cols, vals = [0], [], [], []
     freq, amp, tone, conj = [], [], [], []
     for op, signed_freq, a, pump_key in cpl._flux_letters():
         op = np.asarray(op)
-        r, c = np.nonzero(op)
-        rows.append(r); cols.append(c); vals.append(op[r, c])
+        r, c, v = _triplets(op)
+        rows.append(r); cols.append(c); vals.append(v)
         ptr.append(ptr[-1] + len(r))
         freq.append(float(signed_freq)); amp.append(float(a))
         if pump_key is None:
