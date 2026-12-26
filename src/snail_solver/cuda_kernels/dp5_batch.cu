@@ -20,7 +20,7 @@ __device__ __forceinline__ cplx cscale(double s, cplx a) { return cmk(s * a.re, 
 
 #define MAXLET 32
 #define MAXG 8
-#define NV 8             // global scratch per trajectory: y, k1..k7 (acc, tmp, yi in shared)
+#define NV 10            // global scratch per trajectory: y, k1..k7, tmp, yi (tmp/yi used when lean)
 
 struct Static {
     int dim, nlet, nmax;
@@ -47,6 +47,7 @@ struct Batch {
     long long* nacc; long long* nrej; int* failed;
     cplx* scratch;          // (B, NV, dim)
     double rtol, atol;
+    int lean;               // 1: only acc in shared memory (large dim: more blocks per SM)
 };
 
 __device__ cplx eta_at(const Batch& bt, int b, double t) {
@@ -142,8 +143,9 @@ __global__ void dp5_kernel(Static S, Batch bt) {
     int b = blockIdx.x, tid = threadIdx.x, dim = S.dim;
     cplx* base = bt.scratch + (long long)b * NV * dim;
     cplx* y = base; cplx* ks[7]; for (int j = 0; j < 7; ++j) ks[j] = base + (1 + j) * dim;
-    cplx* acc = (cplx*)smem; cplx* tmp = acc + dim; cplx* yi = tmp + dim;
-    double* red = (double*)(yi + dim);
+    cplx* acc = (cplx*)smem; cplx* tmp; cplx* yi; double* red;
+    if (bt.lean) { tmp = base + 8 * dim; yi = base + 9 * dim; red = (double*)(acc + dim); }
+    else { tmp = acc + dim; yi = tmp + dim; red = (double*)(yi + dim); }
     const double rtol = bt.rtol, atol = bt.atol;
     const double* stops = bt.stops + (long long)b * bt.n_stop;
     int nst = bt.nstop[b];
@@ -273,7 +275,9 @@ extern "C" int dp5_run(int device, int B, int dim, int nlet, int nmax,
     bt.rtol = rtol; bt.atol = atol;
     cudaEvent_t e0, e1; cudaEventCreate(&e0); cudaEventCreate(&e1);
     cudaEventRecord(e0);
-    size_t shbytes = 3 * (size_t)dim * sizeof(cplx) + threads * sizeof(double);
+    // lean layout when three dim-vectors would leave room for < 3 blocks per SM
+    bt.lean = (3 * (size_t)dim * sizeof(cplx) > 72 * 1024) ? 1 : 0;
+    size_t shbytes = (bt.lean ? 1 : 3) * (size_t)dim * sizeof(cplx) + threads * sizeof(double);
     CK(cudaFuncSetAttribute(dp5_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)shbytes));
     dp5_kernel<<<B, threads, shbytes>>>(S, bt);
     cudaEventRecord(e1);
