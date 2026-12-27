@@ -64,6 +64,8 @@ def _letters(pk: Dict[str, Any]):
         if len(np.unique(r_)) != len(r_):
             raise ValueError("cuda_dp5: a letter operator has >1 nonzero in a row")
         colmap[l, r_] = c_; valmap[l, r_] = pk["l_val"][ptr[l]:ptr[l + 1]]
+    if np.any(valmap.imag != 0):          # the kernel scales by the real part only
+        raise ValueError("cuda_dp5: letter operators must have real entries")
     return colmap, valmap
 
 

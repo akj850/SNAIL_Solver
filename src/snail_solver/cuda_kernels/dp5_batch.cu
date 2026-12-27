@@ -109,7 +109,9 @@ __device__ void rhs(const Static& S, const Batch& bt, int b, double t, const cpl
             cplx s = cmk(0, 0);
             for (int l = 0; l < S.nlet; ++l) {
                 long long o = (long long)l * dim + i;
-                s = cadd(s, cmul(cmul(coef[l], S.valmap[o]), acc[S.colmap[o]]));
+                double v = S.valmap[o].re;           // ladder entries are real (sqrt n, 1, 0)
+                cplx c = coef[l];
+                s = cadd(s, cmul(cmk(c.re * v, c.im * v), acc[S.colmap[o]]));
             }
             tmp[i] = cadd(s, cscale(S.g[n], y[i]));
         }
