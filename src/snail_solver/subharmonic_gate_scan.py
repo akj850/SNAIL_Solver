@@ -370,7 +370,8 @@ def _column_expect(col: Dict[str, Any], settings: Dict[str, Any]) -> Dict[str, A
             # Constant (the only chirp source), keyed with the physics.
             "chirp_source": "ridge",
             **({"residual_cap": float(settings["residual_cap_linewidths"])}
-               if settings.get("residual_cap_linewidths") is not None else {})}
+               if settings.get("residual_cap_linewidths") is not None else {}),
+            **({"module_score": 1} if settings.get("module_score") else {})}
 
 
 #: ``--drag-set`` choices: ``ranked`` derives the channels per column by g/|det|
@@ -579,16 +580,20 @@ def solve_column(config: Dict[str, Any], col: Dict[str, Any],
     # does not travel via rec["drag_beat_GHz"], so omitting it scores an UN-DRAGGED
     # pulse. The flat reference passes chirp `[]` (None would inherit the config
     # chirp) but drag_channels None -- `[]` and None are equivalent there.
+    # --module-score: the calibrated (chirped) gate only, the flat reference never.
+    module_score = bool(settings.get("module_score"))
     if int(jobs) > 1:
         # parallel mode: the two independent scores at once (same calls, same results)
         from concurrent.futures import ProcessPoolExecutor
         from snail_solver import gpu_rabi
         with ProcessPoolExecutor(max_workers=2, mp_context=gpu_rabi.pool_context()) as ex:
-            f_chirped = ex.submit(_score_gate_call, (scfg, rec, chirp, solver, used))
+            f_chirped = ex.submit(_score_gate_call, (scfg, rec, chirp, solver, used,
+                                                     module_score))
             f_flat = ex.submit(_score_gate_call, (scfg, rec, [], solver, None))
             chirped, flat = f_chirped.result(), f_flat.result()
     else:
-        chirped = score_gate(scfg, rec, chirp, solver=solver, drag_channels=used)
+        chirped = score_gate(scfg, rec, chirp, solver=solver, drag_channels=used,
+                             module_score=module_score)
         flat = score_gate(scfg, rec, [], solver=solver, drag_channels=None)
 
     stages = out["stages"]
@@ -606,6 +611,7 @@ def solve_column(config: Dict[str, Any], col: Dict[str, Any],
         # t_g_ns / n_drag_channels: each trace's length, and whether it kept its DRAG.
         "fidelity": {k: chirped.get(k) for k in scored},
         "flat": {k: flat.get(k) for k in scored},
+        **({"module": chirped["module"]} if chirped.get("module") else {}),
         "delta_F": ((chirped.get("F_avg") or 0.0) - (flat.get("F_avg") or 0.0)),
         # The only place gate LENGTH is charged for in a closed-system scan.
         "coherence": coherence_penalty(
@@ -640,8 +646,10 @@ def solve_column(config: Dict[str, Any], col: Dict[str, Any],
 def _score_gate_call(a):
     """tune_up_sweep.score_gate in a pool worker (module level: picklable)."""
     from snail_solver.tune_up_sweep import score_gate
-    scfg, rec, chirp, solver, drag_channels = a
-    return score_gate(scfg, rec, chirp, solver=solver, drag_channels=drag_channels)
+    scfg, rec, chirp, solver, drag_channels = a[:5]
+    module_score = bool(a[5]) if len(a) > 5 else False
+    return score_gate(scfg, rec, chirp, solver=solver, drag_channels=drag_channels,
+                      module_score=module_score)
 
 
 def save_column_rabi(cache_path: str, row: Dict[str, Any],
@@ -758,6 +766,7 @@ def run_wp_scan(config: Dict[str, Any], offsets_GHz: Sequence[float],
                 max_ratio: float = 0.3, drag_retries: int = 2,
                 drag_set: str = "ranked",
                 residual_cap_linewidths: Optional[float] = None,
+                module_score: bool = False,
                 replay_rabi_dirs: Sequence[str] = (),
                 column_workers: int = 1,
                 t1_us: Optional[float] = None, t2_us: Optional[float] = None,
@@ -849,6 +858,7 @@ def run_wp_scan(config: Dict[str, Any], offsets_GHz: Sequence[float],
         "drag_set": str(drag_set),
         "chirp_source": "ridge",          # a label; there is no other source
         "residual_cap_linewidths": _opt_float(residual_cap_linewidths),
+        "module_score": bool(module_score),
         "t1_us": _opt_float(t1_us),
         "t2_us": _opt_float(t2_us),
         "decoh_prefactor": float(decoh_prefactor),
@@ -1496,6 +1506,12 @@ def main() -> None:
                     help="clamp step 3's constant carrier correction to LW "
                          "linewidths 1/(2 t_g), so a weak peak far from the measured "
                          "ridge cannot drag the whole chirp off it [no cap]")
+    ap.add_argument("--module-score", action="store_true",
+                    help="also score the calibrated gate over the full 2^n "
+                         "computational subspace (pair + spectators): row['module'] "
+                         "gets F_plus (pair fidelity, every spectator in |+>), "
+                         "spec_coherence_plus, F_spec0/F_spec1/F_mixed and F_module. "
+                         "Coherent only; 2^n extra solves per column; F_avg unchanged")
     ap.add_argument("--replay-rabi", default=None, metavar="DIR[,DIR...]",
                     help="reuse each column's stored "
                          "columns/col_<tag>_rabi.npz from the first DIR that has it "
@@ -1730,6 +1746,7 @@ def main() -> None:
         max_ratio=args.max_ratio, drag_retries=args.drag_retries,
         drag_set=args.drag_set,
         residual_cap_linewidths=args.residual_cap,
+        module_score=args.module_score,
         replay_rabi_dirs=tuple(d for d in (args.replay_rabi or "").split(",") if d),
         contrast_min=args.contrast_min,
         leak_max=args.leak_max,

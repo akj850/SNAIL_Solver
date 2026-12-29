@@ -160,7 +160,7 @@ def score_gate(config: Dict[str, Any], record: Dict[str, Any],
                solver: Optional[Dict[str, Any]] = None,
                fit_virtual_z: bool = True, refit_length: bool = False,
                tg_points: int = 13, tg_lo: float = 0.7, tg_hi: float = 1.3,
-               drag_channels=None,
+               drag_channels=None, module_score: bool = False,
                logger: Optional[logging.Logger] = None) -> Dict[str, Any]:
     """Score the REAL gate at a calibrated operating point.
 
@@ -182,6 +182,11 @@ def score_gate(config: Dict[str, Any], record: Dict[str, Any],
     refit_length : bool, default False
         Re-fit the length for THIS chirp first (a full length scan, ~`tg_points` + 19
         serial solves) -- the fair comparison for the flat carrier.
+    module_score : bool, default False
+        Also evolve the full 2^n computational subspace (pair + spectators) and add
+        ``module`` (see :mod:`snail_solver.module_score`): the pair's fidelity with
+        spectators in |+>, |0>, |1> or mixed, spectator coherence, and the full-module
+        F. Needs spectators; ``F_avg`` is unchanged (still the spectator-|0> score).
 
     Returns
     -------
@@ -224,6 +229,17 @@ def score_gate(config: Dict[str, Any], record: Dict[str, Any],
         chirp_coeffs_GHz=chirp, drag_n_pump=drag_n_pump,
         drag_channels=drag_channels)
     F, leak, _U = cpl.iswap_fidelity(0, 1, t_g, fit_virtual_z=fit_virtual_z, **solver)
+    module = None
+    if module_score:
+        from snail_solver.device_utils import spectator_modes
+        from snail_solver.module_score import score_module
+        n_spec = len(spectator_modes(config, spec_abs_GHz))
+        if n_spec == 0:
+            raise ValueError("score_gate: module_score needs at least one spectator")
+        if cpl.n_modes != 3 + n_spec:
+            raise RuntimeError(f"score_gate: expected modes a, b, coupler + {n_spec} "
+                               f"spectators, coupler has {cpl.n_modes} modes")
+        module = score_module(cpl, t_g, n_spec, fit_virtual_z=fit_virtual_z, **solver)
     P = transfer_probability(config, t_g, amp, wp, solver,
                              spec_abs_GHz=spec_abs_GHz, drag_beat_GHz=drag_beat_GHz,
                              chirp_coeffs_GHz=chirp, drag_n_pump=drag_n_pump,
@@ -232,6 +248,7 @@ def score_gate(config: Dict[str, Any], record: Dict[str, Any],
             "peak_eta": float(peak_eta), "chirp_coeffs_GHz": chirp,
             "F_avg": float(F), "leakage": float(leak), "transfer": float(P),
             "refit_length": bool(refit_length),
+            **({"module": module} if module is not None else {}),
             # What was PLAYED, so a score that dropped its DRAG is visible as such.
             "n_drag_channels": int(len(drag_channels) if drag_channels else 0),
             "drag_beat_GHz": (float(drag_beat_GHz)
